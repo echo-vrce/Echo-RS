@@ -157,6 +157,10 @@ struct Peer {
     loadout_changed: bool,
     /// A loadout we could not read was logged (once per player).
     loadout_unreadable_logged: bool,
+    /// When the player last edited their loadout, and how many of the
+    /// [`LOADOUT_RESAVES`] after it are still to go.
+    loadout_edited_at: Option<Instant>,
+    loadout_resaves_left: usize,
     /// When the player last changed team (the team orbs in the lobby's combat
     /// area): the client sends a new loadout number for it.
     team_changed_at: Option<Instant>,
@@ -211,6 +215,21 @@ fn is_body_state(ty: u64) -> bool {
 }
 
 impl Peer {
+    /// The player edited their loadout (or jersey) at `now`: saved shortly,
+    /// again at each of [`LOADOUT_RESAVES`] after it, and as they leave.
+    fn loadout_edited(&mut self, now: Instant) {
+        self.loadout_save_at = Some(now + LOADOUT_SAVE_DELAY);
+        self.loadout_changed = true;
+        self.loadout_edited_at = Some(now);
+        self.loadout_resaves_left = LOADOUT_RESAVES.len();
+    }
+
+    /// When the next re-save of an edited loadout is due.
+    fn next_resave_at(&self) -> Option<Instant> {
+        let at = LOADOUT_RESAVES.get(LOADOUT_RESAVES.len().checked_sub(self.loadout_resaves_left)?)?;
+        Some(self.loadout_edited_at? + *at)
+    }
+
     /// Native (netrec-lobby-native-20261118, a late joiner): no other
     /// player's equipment, physics, state or touch reaches a newcomer before
     /// its own first equipment update (its spawn); they start 50-150 ms
@@ -247,6 +266,8 @@ impl Peer {
             relay_paced: 0,
             loadout_changed: false,
             loadout_unreadable_logged: false,
+            loadout_edited_at: None,
+            loadout_resaves_left: 0,
             team_changed_at: None,
             generation: None,
             deferred: Vec::new(),
@@ -1435,13 +1456,13 @@ fn key32(v: &[u8]) -> [u8; 32] {
 }
 
 /// A save-loadout report for the backend, from a peer's latest loadout.
-fn loadout_save(lobby: &str, p: &Peer) -> Option<pb::Envelope> {
+fn loadout_save(lobby: &str, p: &Peer, why: &str) -> Option<pb::Envelope> {
     let slot = p.slot?;
     let Some(inst) = msg::parse_loadout(p.loadout.as_deref()?) else {
         warn!(slot, "could not read a changed loadout");
         return None;
     };
-    info!(slot, entrant = %p.entrant_id, items = inst.items.len(), "loadout changed; saving to the backend");
+    info!(slot, entrant = %p.entrant_id, items = inst.items.len(), why, "saving loadout to the backend");
     Some(env(Em::GameServerSaveLoadout(pb::GameServerSaveLoadoutMessage {
         lobby_session_id: lobby.to_string(),
         entrant_id: p.entrant_id.to_string(),
@@ -1517,6 +1538,15 @@ fn profile_periods(unix: u64) -> (String, String) {
 
 /// How long after the last loadout change to save it.
 const LOADOUT_SAVE_DELAY: Duration = Duration::from_millis(1500);
+/// The same save again, this long after the last change. The client also
+/// reports each equip to nakama in its remote logs, sent in batches about
+/// every 15 s, and nakama (EchoTools main, 2026-11-28) applies them over our
+/// save: it guesses the slot from the item (both emotes, both decals, both
+/// patterns, both tints) and resets the body decal. A save after the batch
+/// that carries the last equip puts the exact loadout back; the second one
+/// covers a late or split batch. nakama only takes a save while the player is
+/// in our match, so these are only sent while they are here.
+const LOADOUT_RESAVES: [Duration; 2] = [Duration::from_secs(20), Duration::from_secs(40)];
 /// A loadout number this soon after a team change belongs to the change.
 const TEAM_LOADOUT_WINDOW: Duration = Duration::from_secs(2);
 /// A player who comes back to the same match within this gets their team and
@@ -2081,8 +2111,7 @@ impl Session {
             SAVE_LOADOUT_REQUEST if reliable => {
                 // Everyone else re-dresses this player; the backend gets it shortly.
                 let body = self.peers.get_mut(&from).and_then(|p| {
-                    p.loadout_save_at = Some(Instant::now() + LOADOUT_SAVE_DELAY);
-                        p.loadout_changed = true;
+                    p.loadout_edited(Instant::now());
                     p.loadout.clone()
                 });
                 if let Some(b) = body {
@@ -2093,8 +2122,7 @@ impl Session {
                 if let (Some(p), Some(n)) = (self.peers.get_mut(&from), d.get(8..12)) {
                     let n = u32::from_le_bytes(n.try_into().expect("4 bytes"));
                     if p.jersey.is_some_and(|old| old != n) {
-                        p.loadout_save_at = Some(Instant::now() + LOADOUT_SAVE_DELAY);
-                        p.loadout_changed = true;
+                        p.loadout_edited(Instant::now());
                     }
                     p.jersey = Some(n);
                 }
@@ -2557,8 +2585,7 @@ impl Session {
             }
             // A change after the first one is the player editing their cosmetics.
             if p.loadout.as_deref().is_some_and(|old| old != d) {
-                p.loadout_save_at = Some(Instant::now() + LOADOUT_SAVE_DELAY);
-                p.loadout_changed = true;
+                p.loadout_edited(Instant::now());
             }
             p.loadout = Some(d.to_vec());
         }
@@ -3285,7 +3312,7 @@ impl Session {
         // have written its own older copy of the profile since.
         if p.loadout_save_at.is_some() || p.loadout_changed {
             let lobby = self.info.lobby.to_string();
-            self.fleet_out.extend(loadout_save(&lobby, &p));
+            self.fleet_out.extend(loadout_save(&lobby, &p, "leaving"));
         }
         if let Some(slot) = p.slot {
             self.slot_addr[slot] = None;
@@ -3465,7 +3492,7 @@ impl Session {
     /// map switch and the replication wait after it, loadout saves, the
     /// spectators-only grace and a finished match's end.
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        let peers = self.peers.values().flat_map(|p| [p.t.next_resend_at(), p.loadout_save_at]).flatten().min();
+        let peers = self.peers.values().flat_map(|p| [p.t.next_resend_at(), p.loadout_save_at, p.next_resave_at()]).flatten().min();
         let times = [
             peers,
             self.relay_flush_at,
@@ -3603,11 +3630,13 @@ impl Session {
         let lobby = self.info.lobby.to_string();
         let mut out = Vec::new();
         for p in self.peers.values_mut() {
-            if p.loadout_save_at.is_none_or(|t| t > now) {
-                continue;
+            if p.loadout_save_at.is_some_and(|t| t <= now) {
+                p.loadout_save_at = None;
+                out.extend(loadout_save(&lobby, p, "changed"));
+            } else if p.next_resave_at().is_some_and(|t| t <= now) {
+                p.loadout_resaves_left -= 1;
+                out.extend(loadout_save(&lobby, p, "re-save after the client's equip logs"));
             }
-            p.loadout_save_at = None;
-            out.extend(loadout_save(&lobby, p));
         }
         self.fleet_out.extend(out);
     }
@@ -5863,12 +5892,52 @@ mod server_mute_tests {
             let edited = loadout_of(n, 70);
             s.on_loadout(a[0], &edited);
             assert!(s.peers[&a[0]].loadout_save_at.is_some(), "{n} slots: the edit is saved");
-            let Some(Em::GameServerSaveLoadout(m)) = loadout_save("lobby", &s.peers[&a[0]]).and_then(|e| e.message) else {
+            let Some(Em::GameServerSaveLoadout(m)) = loadout_save("lobby", &s.peers[&a[0]], "test").and_then(|e| e.message) else {
                 panic!("{n} slots: no save");
             };
             assert_eq!(m.loadout_instances[0].items.len(), n);
             assert_eq!(m.loadout_instances[0].items[n - 1].equipped_item, 70 + n as u64 - 1);
         }
+    }
+
+    /// An edited loadout is saved shortly after, again 20 s and 40 s after
+    /// the last edit (over the client's own equip logs), then no more; a new
+    /// edit starts that over. The event drive wakes for each re-save.
+    #[test]
+    fn edited_loadouts_are_saved_again_at_20_and_40_seconds() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        let saves = |s: &mut Session| {
+            s.save_loadouts();
+            std::mem::take(&mut s.fleet_out).into_iter().filter(|e| matches!(e.message, Some(Em::GameServerSaveLoadout(_)))).count()
+        };
+        s.on_loadout(a[0], &loadout_of(20, 50));
+        s.on_loadout(a[0], &loadout_of(20, 70));
+        assert_eq!(saves(&mut s), 0, "not before the save delay");
+        let back = |s: &mut Session, by: Duration| {
+            let p = s.peers.get_mut(&a[0]).unwrap();
+            p.loadout_save_at = p.loadout_save_at.map(|t| t - by);
+            p.loadout_edited_at = p.loadout_edited_at.map(|t| t - by);
+        };
+        back(&mut s, LOADOUT_SAVE_DELAY);
+        assert_eq!(saves(&mut s), 1, "the edit");
+        assert_eq!(saves(&mut s), 0);
+        let now = Instant::now();
+        let due = s.peers[&a[0]].next_resave_at().expect("a re-save is due");
+        assert!(due > now + Duration::from_secs(17) && due <= now + Duration::from_secs(20));
+        assert!(s.next_deadline(now).is_some_and(|d| d <= due), "the event drive wakes for it");
+        back(&mut s, Duration::from_secs(19));
+        assert_eq!(saves(&mut s), 1, "20 s");
+        assert_eq!(saves(&mut s), 0);
+        back(&mut s, Duration::from_secs(20));
+        assert_eq!(saves(&mut s), 1, "40 s");
+        back(&mut s, Duration::from_secs(60));
+        assert_eq!(saves(&mut s), 0, "no more after 40 s");
+        assert_eq!(s.peers[&a[0]].next_resave_at(), None);
+        // A new edit starts the schedule over.
+        s.on_loadout(a[0], &loadout_of(20, 90));
+        assert_eq!(s.peers[&a[0]].loadout_resaves_left, LOADOUT_RESAVES.len());
+        // The other player, who changed nothing, is never saved.
+        assert_eq!(s.peers[&a[1]].next_resave_at(), None);
     }
 
     /// A game asking for its gear tables before VeilNet showed EchoCombat
