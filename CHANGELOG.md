@@ -3,6 +3,11 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.3.8 (2026-11-30)
+
+### Changes
+- Loadouts are saved again 20 s and 40 s after the last change
+
 ## 0.3.7 (2026-11-27)
 
 ### Changes
