@@ -396,6 +396,47 @@ const DISC_STAMP_LEAD_US: u64 = 60_000_000;
 /// (two-player capture).
 const DISC_SILENCE: Duration = Duration::from_millis(1000);
 
+/// After a player takes the disc from another (a catch, a save, a steal),
+/// the previous holder's states that arrive this long after the grant are
+/// still checked against the goals (see [`Takeover`]).
+const TAKEOVER_WINDOW: Duration = Duration::from_millis(200);
+/// Round trips above this are taken as this much when ordering a catch
+/// against the previous holder's disc (an outlier sample, a stalled link).
+const TAKEOVER_MAX_RTT_US: u32 = 400_000;
+
+/// A grant that took the disc from another player while it was in play.
+///
+/// The previous holder's client flies the disc, so the server only learns
+/// where it was half that player's round trip later; the catcher's grab
+/// likewise arrives half the catcher's round trip after the catcher touched
+/// it. Arbitrated in arrival order, a low-ping goalie's save of a high-ping
+/// shooter's shot was granted before the shooter's states that put the disc
+/// in the goal had arrived, and those were then dropped as a stale holder's:
+/// the goal never counted, and everyone who had watched the disc go in saw
+/// it jump back to the goalie's hand. Each of the previous holder's states
+/// that arrives in [`TAKEOVER_WINDOW`] is instead placed on the server's
+/// clock (arrival less half its sender's round trip); one from before the
+/// catch is used as if it had come in before the grant, so the disc that
+/// went in first scores.
+#[derive(Clone, Copy, Debug)]
+struct Takeover {
+    /// The previous holder's handle.
+    from: u32,
+    /// The catcher's handle.
+    to: u32,
+    /// The reset count the catcher was granted.
+    generation: u32,
+    /// When the catcher touched the disc, on the server's clock.
+    touched_at: Instant,
+    /// Past this the previous holder's states are only dropped again.
+    until: Instant,
+}
+
+/// Count `a` is ahead of count `b` as clients read it (by 1 to 7 of the 15).
+fn resets_ahead(a: u32, b: u32) -> bool {
+    (1..8).contains(&((a % DISC_COUNTS + DISC_COUNTS - b % DISC_COUNTS) % DISC_COUNTS))
+}
+
 fn clock_us() -> u64 {
     use std::sync::OnceLock;
     static BASE: OnceLock<(Instant, u64)> = OnceLock::new();
@@ -531,6 +572,9 @@ struct Arena {
     granted: u32,
     /// The holder's last forwarded disc state (64 bytes, still moving).
     holder_state: Option<Vec<u8>>,
+    /// The last grant that took the disc from another player, while that
+    /// player's late states are still ordered against it.
+    takeover: Option<Takeover>,
     /// Frames left in which the server publishes `holder_state` (owner
     /// none, new count) instead of the pinned disc, right after a goal.
     goal_flight: u32,
@@ -575,6 +619,8 @@ struct Arena {
     last_call: u64,
     stun_frames: VecDeque<u64>,
     rampage_until: u64,
+    /// No punch call before this tick (`PUNCH_COOLDOWN_S`).
+    punch_until: u64,
     /// Team requests from the terminal: [blue, orange].
     ready: [bool; 2],
     restart_req: [bool; 2],
@@ -620,6 +666,7 @@ impl Arena {
             disc_resets: 0,
             granted: u32::MAX,
             holder_state: None,
+            takeover: None,
             goal_flight: 0,
             client_resets: None,
             goals_armed: false,
@@ -649,6 +696,7 @@ impl Arena {
             last_call: 0,
             stun_frames: VecDeque::new(),
             rampage_until: 0,
+            punch_until: 0,
             ready: [false; 2],
             restart_req: [false; 2],
             round_live: false,
@@ -716,14 +764,16 @@ impl Arena {
     /// A call that gives way to the others (clears, possession, misses,
     /// jousts, punches): none within `MINOR_GAP_S` of another, and only in
     /// play.
-    fn minor_call(&mut self, delay_s: f32, call: u64) {
+    /// Whether it was called.
+    fn minor_call(&mut self, delay_s: f32, call: u64) -> bool {
         let gap = (super::announcer::MINOR_GAP_S * frame_hz() as f32) as u64;
         if self.phase != Phase::Playing || (self.last_call > 0 && self.tick < self.last_call + gap) {
-            return;
+            return false;
         }
         self.last_call = self.tick;
         let at = self.tick + (delay_s * frame_hz() as f32).round() as u64;
         self.at(at, Act::Event(call, MOD_ANNOUNCER, FILTER_ALL_ALT));
+        true
     }
 
     /// A stun: a punch call, or a rampage call once
@@ -746,8 +796,8 @@ impl Arena {
             self.rampage_until = t + (an::RAMPAGE_COOLDOWN_S * hz) as u64;
             self.last_call = t;
             self.at(t + (an::PUNCH_DELAY_S * hz).round() as u64, Act::Event(an::pick_cue(&[&an::RAMPAGE]), MOD_ANNOUNCER, FILTER_ALL_ALT));
-        } else {
-            self.minor_call(an::PUNCH_DELAY_S, an::pick_cue(&[&an::PUNCH]));
+        } else if t >= self.punch_until && self.minor_call(an::PUNCH_DELAY_S, an::pick_cue(&[&an::PUNCH])) {
+            self.punch_until = t + (an::PUNCH_COOLDOWN_S * hz) as u64;
         }
     }
 
@@ -2229,7 +2279,16 @@ impl Session {
                 if msg::disc_transform(d).is_some() && self.arena.granted != u32::MAX {
                     let handle = self.peers.get(&from).map(|p| (u32::from(p.generation.unwrap_or(0)) << 16) | p.slot.unwrap_or(usize::MAX) as u32);
                     if handle != Some(self.arena.granted) {
+                        // Unless it shows where the disc was before the
+                        // grant's holder touched it (lag compensation).
+                        if let Some(h) = handle {
+                            self.replay_before_takeover(from, h, d);
+                        }
                         return;
+                    }
+                    if self.arena.takeover.is_some_and(|t| t.to == self.arena.granted) {
+                        // The catcher's own disc is in: what came before it is settled.
+                        self.arena.takeover = None;
                     }
                 }
                 self.observe_disc(from, d);
@@ -2827,6 +2886,7 @@ impl Session {
                         self.arena.minor_call(0.0, super::announcer::joust(blue));
                     }
                 }
+                self.note_takeover(from, new_owner, self.arena.disc_resets, stamp as u32);
                 if self.arena.granted != new_owner {
                     self.arena.granted_at = Instant::now();
                 }
@@ -2967,6 +3027,72 @@ impl Session {
         let window_us = (msg::arena_public().goalie_window_ms.max(0.0) * 1000.0) as u128;
         let rtt_us = me.rtt_us().map_or(0, u128::from);
         self.arena.granted_at.elapsed().as_micros() < rtt_us.min(window_us)
+    }
+
+    /// A grant in play that takes the disc from another player: kept so that
+    /// player's late states are ordered against it ([`Takeover`]). `seen` is
+    /// the stamp of the holder's disc state the catcher last saw (the touch
+    /// request's 0x20), logged with how far behind the server's that was.
+    fn note_takeover(&mut self, from: SocketAddr, to: u32, generation: u32, seen: u32) {
+        let prev = self.arena.granted;
+        self.arena.takeover = None;
+        if prev == u32::MAX
+            || prev == to
+            || self.arena.phase != Phase::Playing
+            || self.arena.frozen.is_some()
+            || self.arena.server_disc
+            || !self.handle_present(prev)
+        {
+            return;
+        }
+        let now = Instant::now();
+        let rtt = self.peers.get(&from).and_then(|p| p.rtt_us());
+        let held = self.arena.holder_state.as_deref().is_some_and(|h| h[25] & 0xf == 2);
+        let view_behind_ms = self.arena.holder_state.as_deref().map(|h| (u32::from_le_bytes([h[8], h[9], h[10], h[11]]).wrapping_sub(seen) as i32) / 1000);
+        info!(from = prev & 0xffff, to = to & 0xffff, held, catcher_rtt_ms = ?rtt.map(|u| u / 1000), ?view_behind_ms, disc_at = ?self.arena.disc_at, "disc taken from another player");
+        let Some(rtt) = rtt else { return };
+        let half = Duration::from_micros(u64::from(rtt.min(TAKEOVER_MAX_RTT_US) / 2));
+        self.arena.takeover = Some(Takeover { from: prev, to, generation, touched_at: now.checked_sub(half).unwrap_or(now), until: now + TAKEOVER_WINDOW });
+    }
+
+    /// A disc state from the player the disc was just taken from: if, on the
+    /// server's clock, it is from before the catch, it is used as though it
+    /// had arrived before the grant. It is not forwarded (the others already
+    /// follow the catcher's count); it can only score a goal, which then
+    /// stands over the catch.
+    fn replay_before_takeover(&mut self, from: SocketAddr, handle: u32, d: &[u8]) {
+        let Some(t) = self.arena.takeover else { return };
+        let now = Instant::now();
+        if now > t.until || self.arena.phase != Phase::Playing || self.arena.frozen.is_some() || self.arena.server_disc || t.to != self.arena.granted {
+            self.arena.takeover = None;
+            return;
+        }
+        if t.from != handle {
+            return;
+        }
+        let Some(rtt) = self.peers.get(&from).and_then(|p| p.rtt_us()) else {
+            self.arena.takeover = None;
+            return;
+        };
+        let half = Duration::from_micros(u64::from(rtt.min(TAKEOVER_MAX_RTT_US) / 2));
+        if now.checked_sub(half).unwrap_or(now) > t.touched_at {
+            // From after the catch: the catch stands; the rest are dropped.
+            self.arena.takeover = None;
+            return;
+        }
+        let catcher = std::mem::replace(&mut self.arena.granted, handle);
+        self.observe_disc(from, d);
+        self.arena.granted = catcher;
+        if self.arena.frozen.is_some() {
+            // The goal's count must also be ahead of the catcher's, whose
+            // client holds the disc at the count it was granted: else it
+            // kept its own and never moved to the disc pinned in the goal.
+            if !resets_ahead(self.arena.disc_resets, t.generation) {
+                self.arena.disc_resets = (t.generation + 1) % DISC_COUNTS;
+            }
+            self.arena.takeover = None;
+            info!(scorer = handle & 0xffff, catcher = t.to & 0xffff, resets = self.arena.disc_resets, "lag compensation: the disc was in the goal before it was caught; the goal stands");
+        }
     }
 
     /// A player handle (`gen << 16 | slot`) still names a joined player.
@@ -3996,15 +4122,6 @@ impl Session {
                 super::combat::Out::RestoreBarriers => {
                     for (from, o) in self.gear.restore_barriers() {
                         self.send_gear(from, o);
-                    }
-                }
-                super::combat::Out::TeamLines { team, own, other } => {
-                    let own = component_event(own, u64::MAX, 0x0fff, FILTER_ALL);
-                    let other = component_event(other, u64::MAX, 0x0fff, FILTER_ALL);
-                    let to = [TEAM_BLUE, TEAM_ORANGE][usize::from(team.min(1))];
-                    for a in self.joined() {
-                        let theirs = self.peers.get(&a).is_some_and(|p| matches!(p.team, TEAM_BLUE | TEAM_ORANGE) && p.team != to);
-                        self.reliable_to(a, COMPONENT_EVENT, if theirs { &other } else { &own });
                     }
                 }
                 super::combat::Out::SwapTeams => self.swap_teams(),
@@ -6501,6 +6618,99 @@ mod server_mute_tests {
         s.on_mailbox(a, VOIP, 0, &[9]);
         assert!(s.peers[&b].t.queued_mailbox.is_empty());
     }
+
+    /// A blue shooter (slot 0) whose thrown disc is near orange's goal, an
+    /// orange goalie (slot 1), each with the given round trip (ms).
+    fn shot_on_goal(shooter_rtt_ms: u32, goalie_rtt_ms: u32) -> (Session, SocketAddr, SocketAddr) {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        for (addr, rtt) in [(a[0], shooter_rtt_ms), (a[1], goalie_rtt_ms)] {
+            let p = s.peers.get_mut(&addr).unwrap();
+            p.generation = Some(0);
+            p.t.set_rtt_for_test(rtt * 1000);
+        }
+        s.arena.phase = Phase::Playing;
+        s.arena.goals_armed = true;
+        s.arena.server_disc = false;
+        s.arena.granted = 0;
+        s.arena.disc_owner = 0;
+        // The shooter's disc, 2 m short of orange's goal (at +36 m).
+        s.on_mailbox(a[0], PHYSICS, 7, &disc_state(0, 34_000, 1_000_000));
+        assert_eq!(s.arena.last_disc, Some((0, 0, 34_000)));
+        (s, a[0], a[1])
+    }
+
+    fn disc_state(slot: u16, depth: i32, stamp: u32) -> Vec<u8> {
+        let mut d = [0u8; 64];
+        d[0..2].copy_from_slice(&slot.to_le_bytes());
+        d[4..8].copy_from_slice(&msg::DISC_OBJECT_ID.to_le_bytes());
+        d[8..12].copy_from_slice(&stamp.to_le_bytes());
+        msg::write_disc_transform(&mut d, 0, 0, depth);
+        d.to_vec()
+    }
+
+    /// Slot 1 grabs the disc it last saw at `seen`, believing slot 0 holds it.
+    fn goalie_grabs(s: &mut Session, goalie: SocketAddr, seen: u32) {
+        let mut r = [0u8; 0x30];
+        r[0..4].copy_from_slice(&msg::DISC_OBJECT_ID.to_le_bytes());
+        r[4..6].copy_from_slice(&1u16.to_le_bytes());
+        r[8..12].copy_from_slice(&1u32.to_le_bytes());
+        r[0x0c..0x10].copy_from_slice(&1u32.to_le_bytes());
+        r[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
+        r[0x20..0x24].copy_from_slice(&seen.to_le_bytes());
+        r[0x28] = 1;
+        s.on_touch(goalie, &r);
+        assert_eq!(s.arena.granted, 1, "the save is granted on arrival");
+    }
+
+    /// A low-ping goalie's save reaches the server before the high-ping
+    /// shooter's states that put the disc in the goal. Those states are from
+    /// before the save on the server's clock, so the goal stands, with a
+    /// reset count that moves the goalie's client to the pinned disc too.
+    #[test]
+    fn a_shot_in_the_goal_before_the_save_scores() {
+        let (mut s, shooter, goalie) = shot_on_goal(200, 40);
+        goalie_grabs(&mut s, goalie, 1_000_000);
+        let granted_count = s.arena.disc_resets;
+        // Sent before the shooter heard of the save: the disc through the goal.
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert!(s.arena.frozen.is_some(), "the goal counted");
+        assert!(s.arena.blue > 0);
+        assert!(resets_ahead(s.arena.disc_resets, granted_count), "the goalie's client snaps to the pinned disc");
+        assert!(s.arena.takeover.is_none());
+    }
+
+    /// The goalie's ping is the higher one: the save was made before the
+    /// disc reached the goal on the server's clock, so it stands and the
+    /// shooter's late states are dropped as before.
+    #[test]
+    fn a_save_made_first_stands() {
+        let (mut s, shooter, goalie) = shot_on_goal(40, 200);
+        goalie_grabs(&mut s, goalie, 1_000_000);
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_011_000));
+        assert!(s.arena.frozen.is_none(), "no goal");
+        assert_eq!(s.arena.blue, 0);
+        assert_eq!(s.arena.granted, 1);
+        assert!(s.arena.takeover.is_none(), "a state from after the catch closes the window");
+    }
+
+    /// A state of the shooter's from before the save that misses the goal
+    /// changes nothing: the goalie keeps the disc. Once the goalie's own disc
+    /// is in, the shooter's states are only dropped.
+    #[test]
+    fn late_shooter_states_that_miss_leave_the_save() {
+        let (mut s, shooter, goalie) = shot_on_goal(200, 40);
+        goalie_grabs(&mut s, goalie, 1_000_000);
+        let forwarded = s.arena.holder_state.clone();
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 35_000, 1_011_000));
+        assert!(s.arena.frozen.is_none());
+        assert_eq!(s.arena.granted, 1);
+        assert_eq!(s.arena.holder_state, forwarded, "not forwarded");
+        assert!(s.arena.takeover.is_some(), "still within the window");
+        s.on_mailbox(goalie, PHYSICS, 9, &disc_state(1, 35_200, 5_000_000));
+        assert!(s.arena.takeover.is_none(), "the goalie's disc settles it");
+        s.on_mailbox(shooter, PHYSICS, 7, &disc_state(0, 37_000, 1_022_000));
+        assert!(s.arena.frozen.is_none(), "no goal after the goalie's disc is in");
+    }
 }
 
 #[cfg(test)]
@@ -6625,6 +6835,20 @@ mod arena_end_tests {
         a.tick += hz * 5;
         a.announce_stun();
         assert_eq!(said(&a).len(), 2, "quiet after a rampage");
+
+        // Punch calls: one per `PUNCH_COOLDOWN_S`, however many stuns.
+        let mut a = Arena::new(1, false);
+        a.phase = Phase::Playing;
+        a.tick = 1000;
+        a.announce_stun();
+        for _ in 0..2 {
+            a.tick += hz * 5;
+            a.announce_stun();
+        }
+        assert_eq!(said(&a).len(), 1, "stuns 5 and 10 s later are not called");
+        a.tick = 1000 + (an::PUNCH_COOLDOWN_S * hz as f32) as u64;
+        a.announce_stun();
+        assert_eq!(said(&a).len(), 2, "called again once the cooldown is over");
 
         // Not in play: no lesser calls.
         let mut a = Arena::new(1, false);

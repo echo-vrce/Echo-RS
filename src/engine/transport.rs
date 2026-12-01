@@ -422,6 +422,12 @@ impl Transport {
     /// holds up to one of the client's own frames (13.9 ms at 72 Hz). That
     /// hold is the client's render cadence, not network distance, so one send
     /// interval (the median gap between its mailbox frames) is taken off.
+    #[cfg(test)]
+    pub fn set_rtt_for_test(&mut self, us: u32) {
+        self.rtt_samples.clear();
+        self.rtt_samples.push_back(us);
+    }
+
     pub fn rtt_us(&self) -> Option<u32> {
         let min = self.rtt_samples.iter().copied().min()?;
         Some(min.saturating_sub(self.client_frame_us()))

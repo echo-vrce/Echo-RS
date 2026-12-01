@@ -360,14 +360,17 @@ struct GunHeat {
     last_shot: Option<Instant>,
     last_tick: Instant,
     delay: Duration,
-    /// Per second, as a fraction of full.
+    /// Per second, as a fraction of full: after the delay
+    /// (`heat_cooling_rate`), and while an overheat shows
+    /// (`heat_overheat_venting_rate`).
     cooling: f32,
+    venting: f32,
     overheated: Option<Instant>,
 }
 
 impl Default for GunHeat {
     fn default() -> Self {
-        Self { level: 0.0, last_shot: None, last_tick: Instant::now(), delay: Duration::from_secs(1), cooling: 0.5, overheated: None }
+        Self { level: 0.0, last_shot: None, last_tick: Instant::now(), delay: Duration::from_secs(1), cooling: 0.2, venting: 0.4, overheated: None }
     }
 }
 
@@ -1084,10 +1087,23 @@ impl Gear {
             MAGAZINE_STATE if d.len() == 24 => {
                 let state = arr8(d, 16);
                 let Some(m) = self.mags.get(&arr8(d, 8)).copied() else { return };
-                if state == MAG_THROWN || state == MAG_RELEASED {
-                    let due = now + lifetime(m.item) + cooldown(m.item) + REFUND_OVERDUE_SLACK;
-                    // A later state of the same throw keeps the first deadline.
-                    self.owed_refund.entry(m.thrower).or_insert((due, [m.owner, COOLDOWN_TAIL].concat()));
+                if state == MAG_THROWN || state == MAG_RELEASED || state == MAG_USED {
+                    // The server's refund runs from the throw (lifetime, then
+                    // the cooldown) or, for one the client says was used
+                    // (INSTANT REPAIR), from that. A grenade can be held for
+                    // a while after its release, so each later state moves
+                    // the deadline on: kept at the first one, the safety net
+                    // refunded a held grenade up to 25 s early, and the real
+                    // refund followed (logs 2026-11-24 .. 11-27).
+                    // A used state only moves a deadline already owed (after
+                    // the refund it would owe one that never comes).
+                    let after = if state == MAG_USED { Duration::ZERO } else { lifetime(m.item) };
+                    let due = now + after + cooldown(m.item) + REFUND_OVERDUE_SLACK;
+                    if let Some(e) = self.owed_refund.get_mut(&m.thrower) {
+                        e.0 = e.0.max(due);
+                    } else if state != MAG_USED {
+                        self.owed_refund.insert(m.thrower, (due, [m.owner, COOLDOWN_TAIL].concat()));
+                    }
                 } else if state == MAG_HELD {
                     self.owed_refund.remove(&m.thrower);
                 }
@@ -1511,21 +1527,31 @@ impl Gear {
             .and_then(|m| m.iter().find(|(_, v)| v.get("projectile_damage").and_then(Value::as_f64).is_some_and(|p| (p as f32 - damage).abs() < 0.01)).map(|(k, _)| k.clone()))
             .unwrap_or_else(|| "scout".to_owned());
         let wp = |k: &str, def: f64| w.pointer(&format!("/weapon_properties/{weapon}/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32;
+        // Native (social lobby recording 2026-11-16, every gun): each shot
+        // adds `heat_per_shot`, except a burst gun's burst adds two of them
+        // (RIFLE: 4 shots, +0.055); after `heat_cooldown_delay` it cools at
+        // `heat_cooling_rate` (RIFLE 0.522 -> 0.316 in 1 s, drone gun 0.3/s).
+        // Ours cooled at `heat_venting_rate`, three to four times faster:
+        // only PULSAR, firing inside its delay, ever reached an overheat.
+        let per_shot = wp("heat_per_shot", 10.0) * 2.0 / wp("fire_count", 2.0).max(2.0);
         let h = self.heat.entry(from).or_default();
-        h.cooling = wp("heat_venting_rate", 50.0) / 100.0;
+        h.cooling = wp("heat_cooling_rate", 20.0) / 100.0;
+        h.venting = wp("heat_overheat_venting_rate", 40.0) / 100.0;
         h.delay = Duration::from_secs_f32(wp("heat_cooldown_delay", 1.0).clamp(0.0, 10.0));
         h.last_shot = Some(now);
         h.last_tick = now;
         if h.overheated.is_none() {
-            h.level = (h.level + wp("heat_per_shot", 10.0) / 100.0).min(1.0);
+            h.level = (h.level + per_shot / 100.0).min(1.0);
             if h.level >= 1.0 {
                 h.overheated = Some(now + HEAT_OVERHEAT_SHOWN);
             }
         }
     }
 
-    /// Heat drains after each gun's cooldown delay; an overheat shows full
-    /// for a moment, then 0 (native: 0.998, 0.947, then 0 within 0.45 s).
+    /// Heat drains after each gun's cooldown delay; an overheat shows full,
+    /// drains at the gun's overheat venting rate for a moment, then 0
+    /// (native: 0.998, 0.947, then 0 within 0.45 s; RIFLE 0.997 down at
+    /// 0.4/s, then 0).
     fn cool_guns(&mut self, now: Instant) {
         for h in self.heat.values_mut() {
             let dt = now.saturating_duration_since(h.last_tick).as_secs_f32();
@@ -1534,6 +1560,8 @@ impl Gear {
                 if now >= t {
                     h.overheated = None;
                     h.level = 0.0;
+                } else {
+                    h.level = (h.level - h.venting * dt).max(0.0);
                 }
             } else if h.last_shot.is_none_or(|s| now >= s + h.delay) {
                 h.level = (h.level - h.cooling * dt).max(0.0);
@@ -3985,6 +4013,44 @@ mod tests {
         assert_eq!(f32::from_bits(g.heat_vars(&players[..1])[0].1 as u32), 0.0);
     }
 
+    /// RIFLE as native shows it (social lobby recording 2026-11-16): a 4-shot
+    /// burst adds 0.055; bursts 0.67 s apart build up (inside the 1 s delay);
+    /// after the delay it cools at 0.2/s; enough bursts overheat it.
+    #[test]
+    fn rifle_heat_follows_native() {
+        let mut g = Gear::new();
+        let t0 = Instant::now();
+        let me = addr();
+        let heat = |g: &Gear| f32::from_bits(g.heat_vars(&[(me, 0)])[0].1 as u32);
+        let burst = |g: &mut Gear, at: Instant| {
+            for i in 0..4 {
+                let t = at + Duration::from_millis(100 * i);
+                g.heat_shot(me, 11.0, t);
+                g.cool_guns(t);
+            }
+        };
+        let gap = Duration::from_millis(667);
+        for b in 0..8 {
+            burst(&mut g, t0 + gap * b);
+        }
+        assert!((heat(&g) - 0.44).abs() < 0.01, "{}", heat(&g));
+        let last = t0 + gap * 7 + Duration::from_millis(300);
+        g.cool_guns(last + Duration::from_millis(900));
+        assert!((heat(&g) - 0.44).abs() < 0.01, "held through the delay");
+        for ms in (950..=2000).step_by(50) {
+            g.cool_guns(last + Duration::from_millis(ms));
+        }
+        assert!((heat(&g) - 0.24).abs() < 0.02, "0.2/s after it: {}", heat(&g));
+        // Kept up: an overheat, which others see.
+        let t1 = last + Duration::from_secs(3);
+        let mut top: f32 = 0.0;
+        for b in 0..20 {
+            burst(&mut g, t1 + gap * b);
+            top = top.max(heat(&g));
+        }
+        assert_eq!(top, 1.0);
+    }
+
     /// The second native recording: METEOR on yourself (half of 40), then a
     /// DETONATOR kills you, then the respawn.
     #[test]
@@ -4141,6 +4207,30 @@ mod tests {
         g.later.push((t0 + Duration::from_secs(1), me, out(To::Sender, COOLDOWN_REFUND, &[owner, COOLDOWN_TAIL].concat())));
         assert_eq!(g.due(t0 + Duration::from_secs(1)).iter().filter(|(_, o)| o.ty == COOLDOWN_REFUND).count(), 1);
         assert!(g.due(t0 + late * 3).iter().all(|(_, o)| o.ty != COOLDOWN_REFUND));
+    }
+
+    /// The safety net times a grenade held after its release from the last
+    /// state: released, thrown 20 s later, refunded only once the thrown
+    /// state's deadline has passed. A used state alone owes nothing.
+    #[test]
+    fn held_ordnance_is_not_refunded_early() {
+        let (mut g, me, _, t0) = two_in_the_area();
+        let mag = [7u8; 8];
+        let owner = [9u8; 8];
+        g.mags.insert(mag, Mag { owner, item: ITEM_DET, thrower: me, ending: true, at_spawn: None });
+        let space = g.space;
+        let state = |s: [u8; 8]| [space.as_slice(), &mag, &s].concat();
+        let (released, thrown) = (state(MAG_RELEASED), state(MAG_THROWN));
+        g.on_message(me, MAGAZINE_STATE, &released, t0);
+        let held = Duration::from_secs(20);
+        g.on_message(me, MAGAZINE_STATE, &thrown, t0 + held);
+        let late = lifetime(ITEM_DET) + cooldown(ITEM_DET) + REFUND_OVERDUE_SLACK;
+        assert!(g.due(t0 + late).iter().all(|(_, o)| o.ty != COOLDOWN_REFUND), "not from the release");
+        assert!(g.due(t0 + held + late - Duration::from_secs(1)).iter().all(|(_, o)| o.ty != COOLDOWN_REFUND));
+        assert_eq!(g.due(t0 + held + late).iter().filter(|(a, o)| *a == me && o.ty == COOLDOWN_REFUND).count(), 1);
+        let used = state(MAG_USED);
+        g.on_message(me, MAGAZINE_STATE, &used, t0 + held + late);
+        assert!(g.due(t0 + late * 4).iter().all(|(_, o)| o.ty != COOLDOWN_REFUND), "a used state owes nothing");
     }
 
     /// UMBRAL VEIL and NEUTRON walls are EchoCombat's; a veil is no barrier.

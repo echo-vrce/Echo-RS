@@ -481,37 +481,15 @@ const MAX_UNLOCK: u32 = 99;
 const MAX_CAPTURE: u32 = 59;
 /// 75 points win: a team can start one short of it.
 const MAX_START_SCORE: u32 = 74;
-/// "Five" .. "One" (index 0 is "one"): the capture maps' countdown into the
-/// round and into the point's unlock. Native's own clients say these and the
-/// point's lines below (their level scripts, not the server); on this server
-/// those scripts stay quiet (2026-11-23, 2026-11-26), so the server sends
-/// them. Native has no other announcer line, and neither does this server
-/// (removed 2026-11-25: "round N", "match starting/started", "round
-/// starting", "time extended", "match complete" and six to ten).
-const VO_COUNTDOWN: [u64; 5] = [
-    crate::wire::symbol::symbol("evt_vo_anc_countdown_01"),
-    crate::wire::symbol::symbol("evt_vo_anc_countdown_02"),
-    crate::wire::symbol::symbol("evt_vo_anc_countdown_03"),
-    crate::wire::symbol::symbol("evt_vo_anc_countdown_04"),
-    crate::wire::symbol::symbol("evt_vo_anc_countdown_05"),
-];
-/// The capture point's lines. `mp_combat_gamemode_capturepoint` says
-/// "point unlocking in" and five .. one as the lock runs out (its
-/// `lock_countdown_feedback_7` .. `_1`); `mp_combat_capturable_point` says
-/// "contested" once both teams have been on the unlocked point for 0.25 s,
-/// and on a change of hands "captured" to the new holder's team (and
-/// spectators), "stolen" to the other.
-const VO_POINT_UNLOCKING_IN: u64 = crate::wire::symbol::symbol("evt_vo_anc_point_unlocking_in");
-const VO_POINT_CONTESTED: u64 = crate::wire::symbol::symbol("evt_vo_anc_point_contested");
-const VO_POINT_CAPTURED: u64 = crate::wire::symbol::symbol("evt_vo_anc_point_captured");
-const VO_POINT_STOLEN: u64 = crate::wire::symbol::symbol("evt_vo_anc_point_stolen");
-/// Seconds of lock left when "point unlocking in" is said.
-const UNLOCKING_IN_AT: f32 = 7.0;
-/// Both teams on the point this long before "contested" (the script's delay).
-const CONTESTED_LINE_AFTER: f32 = 0.25;
-/// At most one "contested" this often (the script checks every 0.25 s while
-/// contested; here the line is said once per contention).
-const CONTESTED_LINE_GAP: f32 = 5.0;
+/// The combat announcer's lines ("five" .. "one", "point unlocking in",
+/// "contested", "captured", "stolen", the payload's) are the clients' own:
+/// their level scripts say them from the replicated vars and the server's
+/// game-state and payload events, and native's server sends none (netrec
+/// 2026-11-25 .. 11-28: 4 Combustion and 5 Dyson matches on native servers,
+/// no `evt_vo_anc_*` event, only the team room cue). This
+/// server sent the countdown and the capture point's lines itself while
+/// those scripts were quiet (2026-11-23 .. 11-26); once they spoke again
+/// every line played twice, so it sends none of them now (2026-11-29).
 
 /// Players needed before the pre-match count starts (public: one is enough to
 /// test; native waits for its matchmaker's teams).
@@ -555,9 +533,6 @@ pub enum Out {
     SwapTeams,
     /// A private match restarts: every player's stats back to 0, and sent.
     ResetStats,
-    /// Announcer lines by team: `own` to `team` (0 blue, 1 orange) and to
-    /// spectators, `other` to the other team.
-    TeamLines { team: u8, own: u64, other: u64 },
 }
 
 /// What native's level scripts do that the server repeats: a client's
@@ -771,11 +746,6 @@ struct Capture {
     since_send: f32,
     /// Unlocked this round (native: the owner symbol stays "locked" until then).
     unlocked_once: bool,
-    /// Both teams on it this long (0 when not contested).
-    contested_for: f32,
-    /// "Contested" said for this contention, and how long since the last one.
-    contest_said: bool,
-    since_contest_line: f32,
 }
 
 impl Capture {
@@ -814,9 +784,6 @@ impl Capture {
             sent: None,
             since_send: 0.0,
             unlocked_once: false,
-            contested_for: 0.0,
-            contest_said: false,
-            since_contest_line: f32::MAX,
         })
     }
 
@@ -832,9 +799,6 @@ impl Capture {
         self.sent = None;
         self.since_send = 0.0;
         self.unlocked_once = false;
-        self.contested_for = 0.0;
-        self.contest_said = false;
-        self.since_contest_line = f32::MAX;
     }
 
     fn inside(&self, p: [f32; 3]) -> bool {
@@ -1346,18 +1310,6 @@ impl Combat {
         out
     }
 
-    /// A combat announcer line, as a global event (the way native's own
-    /// team room cue goes out).
-    fn announcer(sym: u64) -> Out {
-        tracing::info!(line = %format!("{sym:016x}"), "combat announcer line sent");
-        Out::Event(sym, u64::MAX, 0x0fff, FILTER_ALL)
-    }
-
-    /// The count down from five as `before` .. `after` seconds pass.
-    fn announce_count(before: f32, after: f32) -> Vec<Out> {
-        (1..=VO_COUNTDOWN.len()).rev().filter(|&n| before > n as f32 && after <= n as f32).map(|n| Self::announcer(VO_COUNTDOWN[n - 1])).collect()
-    }
-
     /// A private match's team (0 blue, 1 orange) pressed ready: native flips
     /// the flag (a second press un-readies). `Some(now ready)` if it counted
     /// (waiting for ready, the start not under way yet).
@@ -1708,11 +1660,7 @@ impl Combat {
                 }
             }
             Phase::TeamRoom => {
-                let before = self.countdown;
                 self.countdown -= dt;
-                if self.capture.is_some() {
-                    out.extend(Self::announce_count(before, self.countdown));
-                }
                 self.team_room_for += dt;
                 while self.cues_left > 0 && self.team_room_for >= TEAM_ROOM_CUES[TEAM_ROOM_CUES.len() - self.cues_left] {
                     self.cues_left -= 1;
@@ -2186,15 +2134,8 @@ impl Combat {
         c.counts = counts;
         c.contested = counts[0] > 0 && counts[1] > 0;
         let alone = |t: usize| counts[t] > 0 && counts[1 - t] == 0;
-        let mut lines = Vec::new();
-        let held = c.possession;
         if c.locked {
-            let before = c.lock_left;
             c.lock_left -= dt;
-            if before > UNLOCKING_IN_AT && c.lock_left <= UNLOCKING_IN_AT {
-                lines.push(Self::announcer(VO_POINT_UNLOCKING_IN));
-            }
-            lines.extend(Self::announce_count(before, c.lock_left));
             if c.lock_left <= 0.0 {
                 c.locked = false;
                 c.unlocked_once = true;
@@ -2222,20 +2163,6 @@ impl Combat {
                     tracing::info!(team = t, "capture point taken");
                 }
             }
-            if c.possession != held && c.possession < NEUTRAL {
-                lines.push(Out::TeamLines { team: c.possession as u8, own: VO_POINT_CAPTURED, other: VO_POINT_STOLEN });
-            }
-            c.since_contest_line += dt;
-            c.contested_for = if c.contested { c.contested_for + dt } else { 0.0 };
-            if !c.contested {
-                c.contest_said = false;
-            } else if !c.contest_said && c.contested_for >= CONTESTED_LINE_AFTER {
-                c.contest_said = true;
-                if c.since_contest_line >= CONTESTED_LINE_GAP {
-                    c.since_contest_line = 0.0;
-                    lines.push(Self::announcer(VO_POINT_CONTESTED));
-                }
-            }
             // Native Dyson (both rounds, to the frame): the holder earns
             // nothing while the other team is on the point at all.
             if c.possession < NEUTRAL && counts[1 - usize::from(c.possession)] == 0 {
@@ -2251,7 +2178,7 @@ impl Combat {
                 self.points_shown = true;
             }
         }
-        let mut out = lines;
+        let mut out = Vec::new();
         if !self.early_lock && (0..2).any(|t| deciding[t] && c.points[t] >= LOCK_AT_POINTS * to_win) {
             self.early_lock = true;
             tracing::info!(points = ?c.points, "capture match nearly decided: entrants locked");
@@ -2865,48 +2792,6 @@ mod tests {
         assert!(c.vars().contains(&(VAR_RED_SCORE, Val::Lo32(1))));
     }
 
-    /// The capture point's lines: "unlocking in" and five .. one as the lock
-    /// runs out, "captured" / "stolen" by team on a change of hands,
-    /// "contested" once per contention.
-    #[test]
-    fn capture_point_lines() {
-        fn lines(v: &[Out]) -> Vec<Out> {
-            v.iter()
-                .filter(|o| matches!(o, Out::TeamLines { .. } | Out::Event(_, u64::MAX, 0x0fff, FILTER_ALL)))
-                .filter(|o| !matches!(o, Out::Event(EV_TEAM_ROOM_CUE, ..)))
-                .cloned()
-                .collect()
-        }
-        let mut c = capture_map(LEVEL_DYSON);
-        let orange = (1u8, true, Some([0.0, 0.0, 0.0]), 3);
-        let blue = (0u8, true, Some([1.0, 0.0, 0.0]), 4);
-        let away = (0u8, true, Some([50.0, 0.0, 0.0]), 4);
-        run(&mut c, 45.5, &[orange]);
-        assert_eq!(c.phase, Phase::Playing);
-        assert!(lines(&run(&mut c, 37.0, &[orange])).is_empty(), "nothing while the lock is long");
-        let mut want = vec![Combat::announcer(VO_POINT_UNLOCKING_IN)];
-        want.extend(VO_COUNTDOWN.iter().rev().map(|&s| Combat::announcer(s)));
-        assert_eq!(lines(&run(&mut c, 8.5, &[orange])), want);
-        assert!(!c.capture.as_ref().expect("c").locked);
-        // Orange takes it from neutral.
-        let v = run(&mut c, 4.5, &[orange, away]);
-        assert_eq!(lines(&v), vec![Out::TeamLines { team: 1, own: VO_POINT_CAPTURED, other: VO_POINT_STOLEN }]);
-        // Both on it: "contested" once, not again for a quick second contention.
-        let v = run(&mut c, 3.0, &[orange, blue]);
-        assert_eq!(lines(&v), vec![Combat::announcer(VO_POINT_CONTESTED)]);
-        run(&mut c, 1.0, &[orange, away]);
-        assert!(lines(&run(&mut c, 1.0, &[orange, blue])).is_empty());
-        run(&mut c, 6.0, &[orange, away]);
-        assert_eq!(lines(&run(&mut c, 1.0, &[orange, blue])), vec![Combat::announcer(VO_POINT_CONTESTED)]);
-        // Blue takes it: blue hears "captured", orange "stolen".
-        let v = run(&mut c, 9.0, &[(1, true, Some([50.0, 0.0, 0.0]), 3), blue]);
-        assert_eq!(lines(&v), vec![Out::TeamLines { team: 0, own: VO_POINT_CAPTURED, other: VO_POINT_STOLEN }]);
-        assert_eq!(VO_POINT_UNLOCKING_IN, 0xd49b_0f7e_717d_ab9a);
-        assert_eq!(VO_POINT_CONTESTED, 0xfcdd_83b0_624a_3706);
-        assert_eq!(VO_POINT_CAPTURED, 0x15c1_6c59_8bd0_ebde);
-        assert_eq!(VO_POINT_STOLEN, 0x56d1_af29_fb21_ce84);
-    }
-
     fn var(c: &Combat, h: u64) -> Option<Val> {
         c.vars().into_iter().find(|e| e.0 == h).map(|e| e.1)
     }
@@ -3023,10 +2908,11 @@ mod tests {
         assert!(!c.step(0.01, &[]).iter().any(|o| matches!(o, Out::Event(EV_GEAR_SHOW, ..))));
     }
 
-    /// Native's announcer lines only: a payload match sends none, a capture
-    /// map the count from five into its round.
+    /// No announcer line from the server (the clients say them all): a
+    /// payload match or a capture map, through the count into the round,
+    /// the point's lock running out, a capture and a contention.
     #[test]
-    fn only_native_announcer_lines_are_sent() {
+    fn no_announcer_lines_are_sent() {
         fn lines(v: Vec<Out>) -> Vec<u64> {
             v.into_iter()
                 .filter_map(|o| match o {
@@ -3039,9 +2925,10 @@ mod tests {
         let on = [(1u8, true, Some(Track::gauss().pos(0.0)), 0)];
         assert_eq!(lines(run(&mut c, 91.0, &on)), Vec::<u64>::new());
         let mut c = capture_map(LEVEL_DYSON);
-        let on = [(1u8, true, Some([0.0, 0.0, 0.0]), 0)];
-        let want: Vec<u64> = VO_COUNTDOWN.iter().rev().copied().collect();
-        assert_eq!(lines(run(&mut c, 60.0, &on)), want);
+        let orange = (1u8, true, Some([0.0, 0.0, 0.0]), 3);
+        let blue = (0u8, true, Some([1.0, 0.0, 0.0]), 4);
+        assert_eq!(lines(run(&mut c, 45.5 + 46.0 + 5.0, &[orange])), Vec::<u64>::new());
+        assert_eq!(lines(run(&mut c, 3.0, &[orange, blue])), Vec::<u64>::new());
     }
 
     #[test]
@@ -3412,9 +3299,6 @@ mod tests {
         assert_eq!(VAR_MS_RED, symbol("net_match_settings_red_score"));
         assert_eq!(VAR_MS_TIME, symbol("net_match_settings_round_time_in_seconds"));
         assert_eq!(VAR_ROUND_OVER, symbol("combat_cease_fire"));
-        for (k, v) in VO_COUNTDOWN.iter().enumerate() {
-            assert_eq!(*v, symbol(&format!("evt_vo_anc_countdown_{:02}", k + 1)));
-        }
     }
 
     /// EchoCombat's RULES page 1 in a private capture match: starting points,

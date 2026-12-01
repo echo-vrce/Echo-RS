@@ -200,9 +200,12 @@ struct Flight {
 }
 
 /// A clear (`clears`, the long_arm award): a throw released in the thrower's
-/// own half at least this far from centre (mm), heading out of it. Native's
-/// own rule is unrecorded.
+/// own half at least this far from centre (mm) that crosses centre before
+/// anyone catches it, still at `CLEAR_MIN_SPEED`. A headbutt is no clear.
+/// Native's own rule is unrecorded.
 pub const CLEAR_FROM_MM: f32 = 12_000.0;
+/// A clear's speed where it crosses centre (m/s): a drifting disc is none.
+pub const CLEAR_MIN_SPEED: f32 = 5.0;
 /// A shot on goal that bounces off a surface within this much of the goal's
 /// plane came off the goal (its ring, or the wall around it).
 const POST_REACH_MM: i32 = 3_000;
@@ -444,15 +447,20 @@ impl DiscTracker {
                 self.flight = Some(Flight { thrower: owner, start, on_goal: false, hit, bounced: false, free: BOUNCE_AFTER, clear_judged: false, posted: false });
                 self.shot_credited = false;
             }
+            // A clear is judged where the throw crosses centre: still in
+            // the thrower's flight (no one caught it on the way), still
+            // moving at `CLEAR_MIN_SPEED`. Judging at the release called
+            // every forward pass, flick and dropped disc in the own end.
             let v0 = self.velocity(0);
+            let z = self.hist.back().map_or(0.0, |s| s.p[2] as f32);
             if let (Some(f), Some(v)) = (self.flight.as_mut(), v0)
                 && f.thrower == owner
                 && !f.clear_judged
-                && len(v) >= FLIGHT_MIN_SPEED
+                && z * attack_sign(team) >= 0.0
             {
                 f.clear_judged = true;
                 let sign = attack_sign(team);
-                if -(f.start[2] as f32) * sign >= CLEAR_FROM_MM && v[2] * sign > 0.0 {
+                if !f.hit && -(f.start[2] as f32) * sign >= CLEAR_FROM_MM && v[2] * sign > 0.0 && len(v) >= CLEAR_MIN_SPEED {
                     self.clears.push(owner);
                 }
             }
@@ -615,6 +623,41 @@ mod tests {
             ts += 33 * MS;
         }
         ts
+    }
+
+    /// A long throw from deep in the own end that crosses centre: a clear,
+    /// judged at centre, not at the release.
+    #[test]
+    fn a_long_throw_out_of_the_own_end_is_a_clear() {
+        let mut t = DiscTracker::new();
+        let at = hold(&mut t, 0, 0, 0, [0, 0, -20_000], 10);
+        // ~12 m/s toward the orange end: 20 m to centre in ~50 samples.
+        let (at, _) = fly(&mut t, at, 0, 0, [0, 0, -19_600], [0, 0, 400], 30);
+        assert!(t.clears.is_empty(), "not judged before centre");
+        fly(&mut t, at, 0, 0, [0, 0, -7_600], [0, 0, 400], 30);
+        assert_eq!(t.clears, vec![0]);
+    }
+
+    /// A forward pass inside the own end, caught by a teammate: no clear.
+    #[test]
+    fn a_pass_caught_in_the_own_end_is_no_clear() {
+        let mut t = DiscTracker::new();
+        let at = hold(&mut t, 0, 0, 0, [0, 0, -20_000], 10);
+        let (at, p) = fly(&mut t, at, 0, 0, [0, 0, -19_600], [0, 0, 400], 15);
+        let at = hold(&mut t, at, 1, 0, p, 10);
+        fly(&mut t, at, 1, 0, [0, 0, p[2] + 400], [0, 300, 0], 10);
+        assert!(t.clears.is_empty());
+    }
+
+    /// A disc let go of in the own end that drifts slowly over centre: no
+    /// clear.
+    #[test]
+    fn a_disc_drifting_over_centre_is_no_clear() {
+        let mut t = DiscTracker::new();
+        let at = hold(&mut t, 0, 0, 0, [0, 0, -13_000], 10);
+        // 3 m/s.
+        fly(&mut t, at, 0, 0, [0, 0, -12_900], [0, 0, 100], 140);
+        assert!(t.clears.is_empty());
     }
 
     /// The team-record hashes are a length-keyed symbol hash of these

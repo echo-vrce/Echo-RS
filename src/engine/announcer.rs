@@ -331,6 +331,9 @@ pub const PUNCH: [Cue; 17] = [
 ];
 /// Native's delay before a punch call.
 pub const PUNCH_DELAY_S: f32 = 0.5;
+/// After a punch call, no other for this long (the host's pick,
+/// 2026-12-01: every stun was called).
+pub const PUNCH_COOLDOWN_S: f32 = 15.0;
 
 /// `RAMPAGE_STUNS` stuns within `RAMPAGE_WINDOW_S`: a rampage call instead
 /// of the punch call, then no other for `RAMPAGE_COOLDOWN_S`.
