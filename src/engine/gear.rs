@@ -120,6 +120,9 @@ const PILLAR_EVENT: u64 = 0x8099_0d12_aec2_bcda;
 const PILLAR_RAISE_DAMAGE: f32 = 50.0;
 const PILLAR_UP: Duration = Duration::from_millis(25_030);
 const PILLAR_RESET_AFTER: Duration = Duration::from_millis(34);
+/// How far from a pillar's centre a hit still lands on it (its box is
+/// 3 x 2 x 0.3 m; neighbouring pillars stand 6 m or more apart).
+const PILLAR_REACH: f32 = 2.5;
 #[cfg(test)]
 const AREA_OBJECT: [u8; 4] = [0x26, 0x45, 0x2b, 0xfc];
 /// Explosion kinds (bytes 8..16 of the explosion messages).
@@ -1813,6 +1816,24 @@ impl Gear {
         v
     }
 
+    /// The Fission pillar a hit at `at` landed on (its centre within
+    /// `PILLAR_REACH`), with its target in the climax space.
+    fn pillar_near(&self, at: [f32; 3]) -> Option<(Barrier, [u8; 8])> {
+        let climax = super::msg::LEVEL_FISSION_CLIMAX.to_le_bytes();
+        let b = self
+            .barriers
+            .iter()
+            .filter(|b| b.space == climax)
+            .map(|b| (dist(b.pos, at), b))
+            .filter(|(d, _)| *d <= PILLAR_REACH)
+            .min_by(|a, b| a.0.total_cmp(&b.0))?
+            .1;
+        let mut target = [0u8; 8];
+        target[..2].copy_from_slice(&b.pool.to_le_bytes());
+        target[4] = 1;
+        Some((*b, target))
+    }
+
     fn barrier(&self, target: [u8; 8]) -> Option<Barrier> {
         self.barrier_in(&self.space, target)
     }
@@ -2339,6 +2360,29 @@ impl Gear {
                 if target[4..8] == HANDLE_KIND && !dummy {
                     // The level's barriers, or a sublevel's (Fission's climax).
                     let known = self.barrier_in(&d[40..44], target);
+                    // Fission's end-game pillars take a gun's plain damage, not
+                    // its barrier multiplier (native public matches: assault 9,
+                    // blaster 2, magnum 45, COMET 60, rocket 30 then its blast
+                    // 40). The barrier one (x0.5, a blaster's cone x0) left
+                    // them barely moving.
+                    let plain = f32_at(d, 44) + self.overcharge_bonus(from, part, now);
+                    if let Some(b) = known.filter(|b| u64::from_le_bytes(b.space) == super::msg::LEVEL_FISSION_CLIMAX) {
+                        return self.hit_barrier(from, Some(b), target, plain, now);
+                    }
+                    // They live in the climax sublevel's space, but a hit on
+                    // one can come tagged with the level's own (where Fission
+                    // lists no barriers): it was taken for a stock 230 barrier,
+                    // "destroyed", and the pillar never rose. The pillar is the
+                    // one the bullet landed on.
+                    if known.is_none()
+                        && d[40..44] == space[..4]
+                        && !self.mags.contains_key(&target)
+                        && !self.walls.contains_key(&target)
+                        && let Some((b, pillar)) = self.pillar_near(at)
+                    {
+                        debug!(%from, pillar = b.handle, tagged = %hex8(target), "hit in the level's space on a Fission pillar");
+                        return self.hit_barrier(from, Some(b), pillar, plain, now);
+                    }
                     if known.is_some() || (d[40..44] == space[..4] && part == PART_BARRIER) {
                         return self.hit_barrier(from, known, target, amount, now);
                     }
@@ -4350,6 +4394,47 @@ mod tests {
         let dd = full.iter().find(|o| o.ty == DEAL_DAMAGE).expect("full health");
         assert_eq!(&dd.body[16..20], &1000f32.to_le_bytes());
         assert_eq!(events(&g.hit_barrier(me, Some(b), target, 30.0, t0 + PILLAR_UP)), 0, "a fresh 1000");
+    }
+
+    /// A hit on a pillar tagged with Fission's own space (not the climax's)
+    /// is that pillar's: it rises, and is never broken as a stock barrier.
+    #[test]
+    fn a_pillar_hit_in_the_level_space_raises_the_pillar() {
+        let (mut g, me, _, t0) = two_in_the_area();
+        g.set_match(super::super::combat::LEVEL_FISSION);
+        let main = super::super::combat::LEVEL_FISSION.to_le_bytes();
+        let climax = super::super::msg::LEVEL_FISSION_CLIMAX.to_le_bytes();
+        let shot = |at: [f32; 3]| {
+            let mut bc = head_shot_on_slot_1();
+            for (i, c) in at.iter().enumerate() {
+                bc[20 + 4 * i..24 + 4 * i].copy_from_slice(&c.to_le_bytes());
+            }
+            bc[32..40].copy_from_slice(&unhex("0b00000001000000"));
+            bc[40..44].copy_from_slice(&main[..4]);
+            bc[48] = PART_BARRIER as u8;
+            bc
+        };
+        // Pillar 5 (handle 261), a hand's width off its centre.
+        let bc = shot([84.47, -1.2, -4.6]);
+        let base = f32_at(&bc, 44);
+        let mut raised = 0;
+        for n in 1..=40 {
+            let v = g.on_message(me, BULLET_COLLISION, &bc, t0);
+            let dd = v.iter().find(|o| o.ty == DEAL_DAMAGE).expect("the pillar's health");
+            assert_eq!(&dd.body[..16], &[climax.as_slice(), &unhex("0500000001000000")].concat()[..]);
+            // The gun's plain damage, not its barrier multiplier.
+            assert_eq!(f32_at(&dd.body, 16), (1000.0 - base * n as f32).max(0.0));
+            raised += v.iter().filter(|o| o.ty == COMPONENT_EVENT && o.body == pillar_event(261)).count();
+            if raised > 0 {
+                break;
+            }
+        }
+        assert_eq!(raised, 2, "up, the event twice");
+        assert!(g.later.is_empty() && g.respawns.is_empty(), "no barrier break");
+        // Far from every pillar: still the level's own barrier, as before.
+        let v = g.on_message(me, BULLET_COLLISION, &shot([0.0, 0.0, 0.0]), t0);
+        let dd = v.iter().find(|o| o.ty == DEAL_DAMAGE).expect("a stock barrier");
+        assert_eq!(&dd.body[..8], &main[..]);
     }
 
     /// A PULSAR head shot (9 x 1.5) from slot 0 on slot 1, as the client sends it

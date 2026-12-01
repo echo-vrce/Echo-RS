@@ -55,8 +55,9 @@ impl Pool {
     }
 
     /// New limits for a running pool: more game servers start on the next
-    /// pass. Lowering them stops nothing that already runs (surplus idle
-    /// ones go only when `--idle-retire-secs` is set).
+    /// pass. Lowering "most at once" below what runs stops the idle ones
+    /// over it (one per pass); busy ones finish their matches first. Other
+    /// surplus idle ones go only when `--idle-retire-secs` is set.
     pub fn set_limits(&self, max_instances: usize, min_idle: usize) {
         let max = max_instances.clamp(1, 1024);
         let min = min_idle.min(max);
@@ -147,8 +148,8 @@ impl Pool {
         });
     }
 
-    /// (idle-ready count, idle candidates for retirement)
-    fn occupancy(&self) -> (usize, Vec<u32>) {
+    /// (idle-ready count, instances idle for at least `retire_after`)
+    fn occupancy(&self, retire_after: Duration) -> (usize, Vec<u32>) {
         let instances = self.instances.lock();
         match self.upstreams.backend {
             Backend::Builtin => {
@@ -159,7 +160,7 @@ impl Pool {
                     match snap.iter().find(|(p, _)| *p == inst.inst.port) {
                         Some((_, Some(idle_for))) => {
                             idle += 1;
-                            if *idle_for >= self.cfg.idle_retire {
+                            if *idle_for >= retire_after {
                                 retire.push(*idx);
                             }
                         }
@@ -174,16 +175,25 @@ impl Pool {
             _ => {
                 let busy = self.upstreams.busy_count();
                 let idle = instances.len().saturating_sub(busy);
-                let retire = self.upstreams.idle_instances(self.cfg.idle_retire).into_iter().filter(|i| instances.contains_key(i)).collect();
+                let retire = self.upstreams.idle_instances(retire_after).into_iter().filter(|i| instances.contains_key(i)).collect();
                 (idle, retire)
             }
         }
     }
 
     async fn rebalance(self: &Arc<Self>) -> Result<()> {
-        let (idle, retire) = self.occupancy();
         let total = self.count();
         let (min_idle, max_instances) = *self.limits.lock();
+        if total > max_instances {
+            // "Most at once" was lowered below what runs: stop an idle one
+            // now, whatever its age, so the backend stops listing it. Busy
+            // ones keep their matches and go on a later pass once empty.
+            if let Some(idx) = self.occupancy(Duration::ZERO).1.first().copied() {
+                self.retire(idx).await;
+            }
+            return Ok(());
+        }
+        let (idle, retire) = self.occupancy(self.cfg.idle_retire);
         if idle < min_idle && total < max_instances {
             let want = (min_idle - idle).min(max_instances - total);
             for _ in 0..want {

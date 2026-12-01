@@ -999,7 +999,7 @@ impl App {
                 ui.end_row();
             });
             if live {
-                hint(ui, "Raising these starts more game servers at once. Lowering them stops none that already run; that takes a restart.");
+                hint(ui, "Raising these starts more game servers at once. Lowering \"most at once\" stops empty ones over it right away, and ones with a match once it ends.");
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {

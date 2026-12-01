@@ -597,6 +597,12 @@ picks a random allowed combat map unless one is given; `lobby.rs` no longer pick
   module `0xc4b6bab2ee99ea6a`, the barrier's net handle, filter 13, `ffffffff`; `DealDamage` 0; the event
   again. Exactly `respawn` s later the same with `DealDamage` max. `gear.rs` now does this (`barriers_of`,
   `hit_barrier`, `respawns` in `due()`); unlisted barriers fall back to 230 hp and no event.
+- Fission's climax pillars (`J:\IDM\combat-samples.zip`, fission/, EchoSpectator captures of native public
+  matches, S>C only): `DealDamage` in the climax space (pools 0-7, 1000 hp), the rise event (`hit_pillar`)
+  twice once at or under 950, the same pair and 1000 exactly 25.06 s later. Damage while up still counts.
+  Bullets take the gun's plain damage, no barrier multiplier (assault 9, blaster 2, magnum 45, COMET 60,
+  rocket 30 + blast 40). The shooter's own `BulletCollision` is not in those captures; hits tagged with
+  the level's space are matched to the nearest pillar (`pillar_near`, 2.5 m).
   The break event is what makes the barrier drop visually; without it clients only stopped colliding.
 
 ### Dummies
@@ -900,7 +906,9 @@ simulates it" or "...sent nothing". If it never works, remove `delegate_disc`. T
   registered the rest go five at a time, and one refused then gives up alone. Before: every instance reconnected
   and registered again 0.5 s after any failure (10k requests from 128 servers).
 - **Server count while running**: stdin `servers <most at once> <kept running>` -> `Pool::set_limits`; the launcher
-  sends it when either number changes. Raising starts servers at once; lowering stops none.
+  sends it when either number changes. Raising starts servers at once. Lowering "most at once" below the running
+  count makes `rebalance` stop idle ones over it (one per 2 s pass, any idle age); busy ones go once their match ends.
+  Lowering only "kept running" still stops none unless `--idle-retire-secs` is set.
 - **Launcher Settings**: Combat pages are per gear (`settings::gear_items`): a gun / tac mod / ordnance shows all
   its entries (its own table, its cone / explosion, its damage table) on one page; the separate Damage tab is gone.
   Names and order are `mp_equipment.json`'s (PROTOSTAR, QUARK, BLAZAR, STARBURST, TRANSLOCATOR, ATTACK DRONE,
