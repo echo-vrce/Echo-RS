@@ -3,6 +3,26 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.3.9 (2026-12-01)
+
+### Changes
+- Gun heat for every gun, fewer announcer calls, goals before saves
+  - Gun heat: other players' heat meters cool at each gun's
+    heat_cooling_rate after its delay, as native does (we used the venting
+    rate, 3-4x faster, so only PULSAR ever showed an overheat). A RIFLE
+    burst adds two shots' heat, and an overheat drains at the gun's
+    overheat venting rate before reaching 0.
+  - Arena announcer: a clear is judged where the throw crosses centre,
+    uncaught, still at 5 m/s, and not off a headbutt. Forward passes,
+    flicks and dropped discs in the own end no longer count. Punch calls
+    play at most once every 15 s; rampage calls are unchanged.
+  - Arena disc: if the shooter's late states show the disc was in the
+    goal before a goalie's catch, the goal counts instead of the save.
+  - Combat: the server no longer sends the countdown and capture point
+    announcer lines; the clients' own scripts say them, and every line
+    was playing twice.
+  - Grenades held after their release are not refunded early.
+
 ## 0.3.8 (2026-11-30)
 
 ### Changes
