@@ -121,15 +121,42 @@ pub struct Upstreams {
     /// Paces registrations with the backend.
     pub gate: Gate,
     start: Instant,
+    /// Where players reach each game server (`host:port` by instance index)
+    /// when that isn't this machine's own address and UDP port: a tunnel
+    /// such as playit.gg. Announced with nakama's `serveraddr=`.
+    public_addrs: Vec<String>,
 }
 
 impl Upstreams {
-    pub fn new(backend: Backend, lan_ip: Ipv4Addr, region: &str, login_url: Option<String>) -> Arc<Self> {
+    pub fn new(backend: Backend, lan_ip: Ipv4Addr, region: &str, login_url: Option<String>, public_addrs: Vec<String>) -> Arc<Self> {
         let login_url = login_url.filter(|u| !u.trim().is_empty()).or_else(|| match &backend {
             Backend::EchoRelay { url } | Backend::Nakama { url } if is_serverdb(url) => Some(login_from_serverdb(url)),
             _ => None,
         });
-        Arc::new(Self { backend, lan_ip, region: sns::symbol(region), login_url, instances: DashMap::new(), wide_registration: AtomicBool::new(true), registration_confirmed: AtomicBool::new(false), backend_nakama: AtomicBool::new(false), layout_flips: Default::default(), layout_quick: AtomicBool::new(false), gate: Gate::new(), start: Instant::now() })
+        Arc::new(Self { backend, lan_ip, region: sns::symbol(region), login_url, instances: DashMap::new(), wide_registration: AtomicBool::new(true), registration_confirmed: AtomicBool::new(false), backend_nakama: AtomicBool::new(false), layout_flips: Default::default(), layout_quick: AtomicBool::new(false), gate: Gate::new(), start: Instant::now(), public_addrs })
+    }
+    /// The backend URL for one instance's socket: with its public address
+    /// (`serveraddr=`) when it has one. A host name is looked up here, at
+    /// each (re)registration, and sent as its IPv4 address: nakama would take
+    /// the name's first address, which may be IPv6, and Echo reaches only
+    /// IPv4.
+    async fn instance_url(&self, idx: u32, url: &str) -> String {
+        let url = with_features(url);
+        let Some(addr) = self.public_addrs.get(idx as usize).filter(|_| !url.contains("serveraddr=")) else { return url };
+        let addr = match tokio::net::lookup_host(addr.as_str()).await {
+            Ok(mut found) => match found.find(SocketAddr::is_ipv4) {
+                Some(v4) => v4.to_string(),
+                None => {
+                    warn!(instance = idx, %addr, "the public address has no IPv4 address: players can't reach it");
+                    addr.clone()
+                }
+            },
+            Err(e) => {
+                warn!(instance = idx, %addr, error = %e, "looking up the public address failed; sending the name as it is");
+                addr.clone()
+            }
+        };
+        format!("{url}&serveraddr={addr}")
     }
     fn state(&self, idx: u32) -> Arc<InstanceState> {
         self.instances.entry(idx).or_default().clone()
@@ -240,7 +267,7 @@ async fn bridge_nakama(up: &Upstreams, idx: u32, local: WebSocket, url: &str) ->
     if is_serverdb(url) {
         return bridge_echorelay(up, idx, local, url).await;
     }
-    let url = with_features(url);
+    let url = up.instance_url(idx, url).await;
     let (remote, _) = tokio::time::timeout(REG_RETRY, tokio_tungstenite::connect_async(url.as_str())).await.context("nakama did not answer the connection")?.context("connecting to nakama")?;
     debug!(instance = idx, "bridged to nakama");
     let (mut rtx, mut rrx) = remote.split();
@@ -487,7 +514,7 @@ fn from_echorelay(up: &Upstreams, idx: u32, symbol: u64, p: &[u8]) -> Result<Opt
 async fn bridge_echorelay(up: &Upstreams, idx: u32, local: WebSocket, url: &str) -> Result<()> {
     // (nakama behind a /serverdb path reads the features too; EchoRelay
     // ignores query keys it does not know.)
-    let url = with_features(url);
+    let url = up.instance_url(idx, url).await;
     let (remote, _) = tokio::time::timeout(REG_RETRY, tokio_tungstenite::connect_async(url.as_str())).await.context("the ServerDB did not answer the connection")?.context("connecting to ServerDB")?;
     debug!(instance = idx, "connected to EchoRelay ServerDB");
     let mut nakama = false;
@@ -1081,9 +1108,18 @@ mod tests {
     /// With a map list and a ServerDB socket known to be nakama, the
     /// registration goes as nakama's protobuf frame carrying the levels;
     /// otherwise as the legacy registration.
+    #[tokio::test]
+    async fn each_instance_announces_its_own_public_address_as_ipv4() {
+        let addrs = vec!["localhost:41234".to_string(), "1.2.3.4:5000".to_string()];
+        let up = Upstreams::new(Backend::EchoRelay { url: "ws://h:80/serverdb?api_key=x".into() }, Ipv4Addr::new(192, 168, 1, 5), "default", None, addrs);
+        assert!(up.instance_url(0, "ws://h:80/serverdb?api_key=x").await.ends_with("&serveraddr=127.0.0.1:41234"));
+        assert!(up.instance_url(1, "ws://h:80/serverdb").await.ends_with("&serveraddr=1.2.3.4:5000"));
+        assert!(!up.instance_url(2, "ws://h:80/serverdb").await.contains("serveraddr"));
+    }
+
     #[test]
     fn map_list_goes_in_the_protobuf_registration() {
-        let up = Upstreams::new(Backend::EchoRelay { url: "ws://h:80/serverdb".into() }, Ipv4Addr::new(192, 168, 1, 5), "default", None);
+        let up = Upstreams::new(Backend::EchoRelay { url: "ws://h:80/serverdb".into() }, Ipv4Addr::new(192, 168, 1, 5), "default", None, Vec::new());
         let levels = vec![sns::symbol("mpl_arena_a"), sns::symbol("mpl_combat_fission")];
         let reg = |installed_levels: Vec<u64>| {
             env_msg(Em::GameServerRegistration(pb::GameServerRegistrationMessage {

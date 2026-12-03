@@ -80,6 +80,16 @@ pub fn mode_name(mode: u64) -> String {
     MODES.iter().find(|(n, _)| symbol(n) == mode).map(|(n, _)| n.to_string()).unwrap_or_else(|| format!("{mode:#018x}"))
 }
 
+/// The mode's short label ("Arena (public)"), else its name.
+pub fn mode_label(mode: u64) -> String {
+    MODES.iter().find(|(n, _)| symbol(n) == mode).map(|(_, l)| l.to_string()).unwrap_or_else(|| mode_name(mode))
+}
+
+/// The map's short label ("Combat: Fission"), else its name.
+pub fn level_label(level: u64) -> String {
+    MAPS.iter().find(|(n, _)| symbol(n) == level).map(|(_, l)| l.to_string()).unwrap_or_else(|| level_name(level))
+}
+
 pub fn level_name(level: u64) -> String {
     MAPS.iter().find(|(n, _)| symbol(n) == level).map(|(n, _)| n.to_string()).unwrap_or_else(|| format!("{level:#018x}"))
 }

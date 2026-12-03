@@ -1829,6 +1829,47 @@ impl Session {
         self.frame
     }
 
+    /// This session for the status page: mode, map, score and who is in it.
+    pub fn status(&self) -> serde_json::Value {
+        let mut players: Vec<_> = self
+            .peers
+            .values()
+            .filter(|p| p.stage == Stage::Joined)
+            .map(|p| {
+                let name = p.entrant_header.as_deref().and_then(|h| h.get(60..96)).map(|n| n.split(|&b| b == 0).next().unwrap_or(&[])).unwrap_or(&[]);
+                let team = match p.team {
+                    TEAM_BLUE => "blue",
+                    TEAM_ORANGE => "orange",
+                    TEAM_SPECTATOR => "spectator",
+                    TEAM_MODERATOR => "moderator",
+                    _ => "social",
+                };
+                serde_json::json!({
+                    "slot": p.slot,
+                    "name": String::from_utf8_lossy(name),
+                    "team": team,
+                    "ping_ms": p.t.rtt_us().map(|u| (u + 500) / 1000),
+                })
+            })
+            .collect();
+        players.sort_by_key(|p| p["slot"].as_u64());
+        let score = if let Some(c) = &self.combat {
+            c.status()
+        } else if !self.social && self.info.level == LEVEL_ARENA {
+            let a = &self.arena;
+            serde_json::json!({ "blue": a.blue, "orange": a.red, "clock_s": a.clock.max(0.0).round(), "phase": format!("{:?}", a.phase) })
+        } else {
+            serde_json::Value::Null
+        };
+        serde_json::json!({
+            "lobby": self.info.lobby.to_string(),
+            "mode": super::filter::mode_label(self.info.mode),
+            "map": super::filter::level_label(self.info.level),
+            "score": score,
+            "players": players,
+        })
+    }
+
     pub fn peer_count(&self) -> usize {
         self.peers.len()
     }
@@ -2468,7 +2509,12 @@ impl Session {
     /// the accept (in the match) is a kick: nakama's (and Atlas's) kick is a
     /// "players rejected" with the reason "kicked from server". It used to be
     /// ignored, and the player stayed until their game timed out (~30 s).
-    pub fn on_accept(&mut self, ids: &[String], accepted: bool) {
+    ///
+    /// Except "disconnected" (8): that is the backend losing the player's own
+    /// connection to it, which says nothing about their game here. Kicking on
+    /// it dropped players whose match was fine; one whose game really went
+    /// leaves by its disconnect or the peer timeout anyway.
+    pub fn on_accept(&mut self, ids: &[String], accepted: bool, code: i32) {
         for id in ids {
             let Ok(eid) = id.parse::<Uuid>() else { continue };
             let Some((addr, stage)) = self.peers.iter().find(|(_, p)| p.entrant_id == eid).map(|(a, p)| (*a, p.stage)) else {
@@ -2476,6 +2522,10 @@ impl Session {
             };
             if stage != Stage::AwaitingAccept {
                 if !accepted && stage != Stage::Handshake {
+                    if code == pb::lobby_entrants_reject_message::Code::Disconnected as i32 {
+                        info!(%addr, entrant = %eid, "backend lost the player's connection to it; they stay");
+                        continue;
+                    }
                     info!(%addr, entrant = %eid, "backend removed the player (kick)");
                     self.kick(id);
                 }
@@ -6389,14 +6439,37 @@ mod server_mute_tests {
         let a: SocketAddr = "10.0.0.1:1".parse().unwrap();
         let eid = Uuid::from_u128(7);
         s.peers.insert(a, joined_peer(eid));
-        s.on_accept(&[eid.to_string()], true);
+        s.on_accept(&[eid.to_string()], true, 0);
         assert!(s.peers.contains_key(&a), "an accept changes nothing");
-        s.on_accept(&[eid.to_string()], false);
+        s.on_accept(&[eid.to_string()], false, pb::lobby_entrants_reject_message::Code::Disconnected as i32);
+        assert!(s.peers.contains_key(&a), "the backend losing its own link to the player is not a kick");
+        s.on_accept(&[eid.to_string()], false, pb::lobby_entrants_reject_message::Code::Kicked as i32);
         assert!(!s.peers.contains_key(&a), "kicked");
         let kicked = s.fleet_out.iter().any(|e| {
             matches!(&e.message, Some(Em::LobbyEntrantRemoved(r)) if r.code == pb::lobby_entrant_removed_message::Code::Kicked as i32)
         });
         assert!(kicked, "the backend is told");
+    }
+
+    #[test]
+    fn status_lists_the_match_and_its_players() {
+        let mut s = Session::new(SessionInfo { lobby: Uuid::from_u128(9), mode: crate::sns::symbol("echo_arena"), level: msg::LEVEL_ARENA }, 1);
+        let mut p = joined_peer(Uuid::from_u128(7));
+        p.slot = Some(0);
+        p.team = TEAM_ORANGE;
+        let mut header = vec![0u8; 96];
+        header[60..65].copy_from_slice(b"Kitty");
+        p.entrant_header = Some(header);
+        s.peers.insert("10.0.0.1:1".parse().unwrap(), p);
+        s.arena.blue = 2;
+        s.arena.red = 3;
+        let v = s.status();
+        assert_eq!(v["lobby"], Uuid::from_u128(9).to_string());
+        assert_eq!(v["mode"], "Arena (public)");
+        assert_eq!(v["map"], "Arena");
+        assert_eq!((v["score"]["blue"].as_u64(), v["score"]["orange"].as_u64()), (Some(2), Some(3)));
+        assert_eq!(v["players"][0]["name"], "Kitty");
+        assert_eq!(v["players"][0]["team"], "orange");
     }
 
     #[test]
