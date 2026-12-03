@@ -76,6 +76,11 @@ struct Args {
     #[arg(long, env = "ERS_IDLE_RETIRE_SECS", default_value_t = 0)]
     idle_retire_secs: u64,
 
+    /// Write every game server's state (mode, score, players, ping, lobby id)
+    /// to this JSON file every 2 s, for a remote status page.
+    #[arg(long, env = "ERS_STATUS_FILE")]
+    status_file: Option<PathBuf>,
+
     /// Arena: players needed on each team before the 45 s pre-match countdown
     /// starts. 0 (the default, like native public servers) starts it as soon
     /// as anyone joins.
@@ -93,6 +98,15 @@ struct Args {
     /// shots over the rate and hits far from their victim; `off`.
     #[arg(long, env = "ERS_CHEAT_CHECKS", default_value = "log", value_parser = engine::checks::parse_mode)]
     cheat_checks: engine::checks::Mode,
+
+    /// Where players on the internet reach the game servers when it isn't
+    /// this machine's address and UDP ports, such as a playit.gg tunnel:
+    /// `host:port`, comma-separated, one per game server; `host:first-last`
+    /// stands for one per port. The game servers are capped to the number
+    /// given, and UPnP is turned off. Sent to nakama (EchoVRCE) as
+    /// `serveraddr=`.
+    #[arg(long, env = "ERS_PUBLIC_ADDR", value_delimiter = ',')]
+    public_addr: Vec<String>,
 
     /// Don't ask the router (UPnP) to forward the server's ports.
     #[arg(long, env = "ERS_NO_UPNP")]
@@ -263,6 +277,30 @@ fn bind_tcp(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
 
 /// This host's public IPv4 as the internet sees it (behind CGNAT, the shared
 /// address the backend hands players), from api.ipify.org over IPv4.
+/// `--public-addr` values as one `host:port` per game server; `host:a-b`
+/// expands to a..=b.
+fn public_addrs(given: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for g in given.iter().map(|g| g.trim()).filter(|g| !g.is_empty()) {
+        let g = g.trim_start_matches("udp://");
+        let Some((host, ports)) = g.rsplit_once(':') else { bail!("--public-addr {g:?}: needs host:port") };
+        if host.is_empty() || host.contains(['/', ' ', '&', '?', '#']) {
+            bail!("--public-addr {g:?}: {host:?} is not a host name or IP address");
+        }
+        let port = |p: &str| p.trim().parse::<u16>().ok().filter(|&p| p > 0);
+        let (a, b) = match ports.split_once('-') {
+            Some((a, b)) => (port(a), port(b)),
+            None => (port(ports), port(ports)),
+        };
+        let (Some(a), Some(b)) = (a, b) else { bail!("--public-addr {g:?}: {ports:?} is not a port (1-65535) or range like 41234-41237") };
+        if b < a || b - a >= 256 {
+            bail!("--public-addr {g:?}: the port range must run upwards and hold at most 256 ports");
+        }
+        out.extend((a..=b).map(|p| format!("{host}:{p}")));
+    }
+    Ok(out)
+}
+
 fn fetch_public_ipv4() -> Option<Ipv4Addr> {
     use std::io::{Read, Write};
     use std::net::ToSocketAddrs;
@@ -325,7 +363,7 @@ async fn main() -> Result<()> {
         // SAFETY: plain Win32 call, no pointers; the period lasts for the process.
         unsafe { timeBeginPeriod(1) };
     }
-    let args = Args::parse();
+    let mut args = Args::parse();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&args.log)))
         .with_target(false)
@@ -424,7 +462,20 @@ async fn main() -> Result<()> {
     }
     let store = store::Store::open(&args.data_dir, !args.no_unlock_all, args.require_password).context("opening data directory")?;
     let hub = lobby::Hub::new(store, lobby::Advertise { lan_ip, public_ip }, moderators);
-    let upstreams = upstream::Upstreams::new(backend.clone(), lan_ip, &args.region, args.login_url.clone());
+    let tunnel = public_addrs(&args.public_addr)?;
+    if !tunnel.is_empty() {
+        if matches!(backend, upstream::Backend::Builtin) {
+            bail!("--public-addr is for an EchoVRCE (nakama) backend; with the built-in one use --public-ip");
+        }
+        tracing::info!(addresses = %tunnel.join(", "), "players reach the game servers through these public addresses (tunnel); UPnP off");
+        args.no_upnp = true;
+        if args.max_instances > tunnel.len() {
+            tracing::info!(max = tunnel.len(), "game servers capped to one per public address");
+            args.max_instances = tunnel.len();
+        }
+        args.min_idle = args.min_idle.min(args.max_instances);
+    }
+    let upstreams = upstream::Upstreams::new(backend.clone(), lan_ip, &args.region, args.login_url.clone(), tunnel);
     let login_url = upstreams.login_url.clone();
     let app = services::App::new(hub.clone(), upstreams.clone(), args.fleet_token.clone());
 
@@ -491,6 +542,9 @@ async fn main() -> Result<()> {
     *hub.scale_tx.lock() = Some(wake_tx.clone());
     let _ = wake_tx.send(());
     let pool_task = tokio::spawn(pool.clone().run(wake_rx));
+    if let Some(path) = args.status_file.clone() {
+        tokio::spawn(write_status(path));
+    }
     {
         let (pool, wake) = (pool.clone(), wake_tx.clone());
         tokio::spawn(async move {
@@ -533,4 +587,42 @@ async fn main() -> Result<()> {
     pool.shutdown().await;
     tokio::task::spawn_blocking(upnp::close_all).await.ok();
     Ok(())
+}
+
+/// `--status-file`: every game server's live state, rewritten every 2 s
+/// (through a temporary file, so a reader never sees half of it).
+async fn write_status(path: PathBuf) {
+    let tmp = path.with_extension("tmp");
+    let mut every = tokio::time::interval(Duration::from_secs(2));
+    let mut warned = false;
+    loop {
+        every.tick().await;
+        let servers: Vec<serde_json::Value> = engine::LIVE.lock().values().cloned().collect();
+        let updated = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let doc = serde_json::json!({ "updated": updated, "version": env!("CARGO_PKG_VERSION"), "servers": servers });
+        let text = serde_json::to_string(&doc).expect("json");
+        if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)) {
+            if !warned {
+                warn!(error = %e, path = %path.display(), "could not write the status file");
+                warned = true;
+            }
+        } else {
+            warned = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod public_addr_tests {
+    use super::public_addrs;
+
+    #[test]
+    fn addresses_and_ranges_give_one_per_game_server() {
+        let got = public_addrs(&["  a.gl.at.ply.gg:41234 ".into(), "1.2.3.4:5000-5002".into()]).unwrap();
+        assert_eq!(got, ["a.gl.at.ply.gg:41234", "1.2.3.4:5000", "1.2.3.4:5001", "1.2.3.4:5002"]);
+        assert!(public_addrs(&["nohost".into()]).is_err());
+        assert!(public_addrs(&["h:0".into()]).is_err());
+        assert!(public_addrs(&["h:9-3".into()]).is_err());
+        assert!(public_addrs(&["h:1&x=y".into()]).is_err());
+    }
 }

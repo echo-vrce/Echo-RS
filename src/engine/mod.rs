@@ -24,6 +24,7 @@ pub mod transport;
 pub mod veilnet;
 pub mod walls;
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -83,6 +84,22 @@ const FRAME_WAKE_MARGIN_US: u64 = 100;
 /// Wakes in event drive come at least this far apart, so a deadline that
 /// stays in the past cannot spin the loop.
 const EVENT_MIN_SLEEP: Duration = Duration::from_millis(1);
+
+/// What each game server is doing (instance -> JSON), for `--status-file`.
+pub static LIVE: parking_lot::Mutex<BTreeMap<u32, serde_json::Value>> = parking_lot::const_mutex(BTreeMap::new());
+
+fn publish(idx: u32, port: u16, session: Option<&Session>) {
+    let v = serde_json::json!({ "instance": idx, "port": port, "session": session.map(Session::status) });
+    LIVE.lock().insert(idx, v);
+}
+
+/// Takes the instance out of [`LIVE`] however its task ends.
+struct Unlist(u32);
+impl Drop for Unlist {
+    fn drop(&mut self) {
+        LIVE.lock().remove(&self.0);
+    }
+}
 
 pub struct Instance {
     pub port: u16,
@@ -150,6 +167,8 @@ fn combat_map(mode: u64) -> u64 {
 
 async fn run(idx: u32, socket: UdpSocket, url: String, mut stop: watch::Receiver<bool>, cfg: EngineConfig) {
     let port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
+    let _unlist = Unlist(idx);
+    publish(idx, port, None);
     let mut backoff = Duration::from_millis(200);
     loop {
         if *stop.borrow() {
@@ -169,6 +188,7 @@ async fn run(idx: u32, socket: UdpSocket, url: String, mut stop: watch::Receiver
         };
         backoff = Duration::from_millis(200);
         let ended = serve(idx, port, &socket, ws, &mut stop, cfg).await;
+        publish(idx, port, None);
         if ended {
             return;
         }
@@ -254,7 +274,13 @@ async fn serve(idx: u32, port: u16, socket: &UdpSocket, ws: Ws, stop: &mut watch
     let event = cfg.drive == Drive::Event;
     let mut wakes: u64 = 0;
     let mut wakes_logged = Instant::now();
+    let mut published = (Instant::now(), false);
     let result = loop {
+        // The status snapshot: each second, and at once when a session starts or ends.
+        if published.0.elapsed() >= Duration::from_secs(1) || published.1 != session.is_some() {
+            publish(idx, port, session.as_ref());
+            published = (Instant::now(), session.is_some());
+        }
         // Event drive: no server frames while nobody is connected (the
         // session's deadlines still wake it: an empty session's end, a
         // finished match's close). A connecting player's first packet makes
@@ -624,13 +650,13 @@ fn on_fleet(
         },
         Em::LobbyEntrantsAccept(a) => {
             if let Some(s) = session.as_mut() {
-                s.on_accept(&a.entrant_ids, true);
+                s.on_accept(&a.entrant_ids, true, 0);
                 out.append(&mut s.fleet_out);
             }
         }
         Em::LobbyEntrantReject(r) => {
             if let Some(s) = session.as_mut() {
-                s.on_accept(&r.entrant_ids, false);
+                s.on_accept(&r.entrant_ids, false, r.code);
                 out.append(&mut s.fleet_out);
             }
         }

@@ -1547,6 +1547,16 @@ impl Combat {
     }
 
     /// A capture point map (else a payload map).
+    /// The match for the status page: rounds won (capture maps) and the clock.
+    pub fn status(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rounds": self.capture.is_some().then_some(self.rounds_won),
+            "round": self.capture.is_some().then_some(self.round),
+            "clock_s": self.clock.max(0.0).round(),
+            "phase": format!("{:?}", self.phase),
+        })
+    }
+
     pub fn is_capture(&self) -> bool {
         self.capture.is_some()
     }

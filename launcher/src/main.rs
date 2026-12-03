@@ -66,10 +66,8 @@ enum CheatChecks {
 struct Setup {
     /// The pasted config.json (or a bare serverdb URL).
     config_json: String,
-    /// Most game servers running at once.
+    /// Game servers: all of them run, registered and waiting for players.
     max_games: u32,
-    /// Game servers kept started and waiting.
-    keep_running: u32,
     /// UDP port of game server 1; game server N uses this + N - 1.
     udp_port: u16,
     frame_hz: u32,
@@ -81,6 +79,13 @@ struct Setup {
     public_ip: String,
     /// Ask the router (UPnP) to forward the game ports.
     upnp: bool,
+    /// Players reach the game servers through playit.gg tunnels.
+    #[serde(default)]
+    playit: bool,
+    /// The tunnels' public addresses, one per game server (`host:port`,
+    /// comma or line separated; `host:first-last` for a port range).
+    #[serde(default)]
+    playit_addrs: String,
     cheat_checks: CheatChecks,
     /// Answer EchoCombat (VeilNet). Off: players get stock Combat.
     echocombat: bool,
@@ -93,9 +98,9 @@ struct Setup {
     #[serde(default)]
     debug_log: bool,
     /// Event drive (`--drive event`): other players' movement goes out as it
-    /// arrives instead of with the next server frame. Off until it has been
-    /// played with full lobbies.
-    #[serde(default)]
+    /// arrives instead of with the next server frame. On by default (saved
+    /// under a new name, so setups saved while it was off by default get it).
+    #[serde(default = "yes", rename = "faster_player_updates")]
     event_drive: bool,
 }
 
@@ -103,8 +108,7 @@ impl Default for Setup {
     fn default() -> Self {
         Self {
             config_json: String::new(),
-            max_games: 16,
-            keep_running: 2,
+            max_games: 4,
             udp_port: 6792,
             frame_hz: 120,
             mode_choice: ModeChoice::All,
@@ -114,14 +118,20 @@ impl Default for Setup {
             region: "default".into(),
             public_ip: String::new(),
             upnp: true,
+            playit: false,
+            playit_addrs: String::new(),
             cheat_checks: CheatChecks::Log,
             echocombat: true,
             balance: serde_json::Map::new(),
             auto_update: true,
             debug_log: false,
-            event_drive: false,
+            event_drive: true,
         }
     }
+}
+
+fn yes() -> bool {
+    true
 }
 
 enum Parsed {
@@ -155,8 +165,21 @@ impl Setup {
         (!s.is_empty()).then(|| s.to_string())
     }
 
+    /// Game servers that will run: with playit, one per tunnel address.
+    fn game_count(&self) -> u32 {
+        match self.tunnels() {
+            Some(Ok(t)) if !t.is_empty() => self.max_games.max(1).min(t.len() as u32),
+            _ => self.max_games.max(1),
+        }
+    }
+
     fn udp_last(&self) -> u32 {
-        u32::from(self.udp_port) + self.max_games.max(1) - 1
+        u32::from(self.udp_port) + self.game_count() - 1
+    }
+
+    /// The playit.gg addresses, one per game server; None with playit off.
+    fn tunnels(&self) -> Option<Result<Vec<String>, String>> {
+        self.playit.then(|| parse_tunnels(&self.playit_addrs))
     }
 
     /// `hub` is the local-only TCP port the game servers use to reach the
@@ -168,8 +191,8 @@ impl Setup {
             "--upstream", upstream,
             "--bind", &format!("127.0.0.1:{hub}"),
             "--udp-port", &self.udp_port.to_string(),
-            "--max-instances", &self.max_games.max(1).to_string(),
-            "--min-idle", &self.keep_running.min(self.max_games).to_string(),
+            "--max-instances", &self.game_count().to_string(),
+            "--min-idle", &self.game_count().to_string(),
             "--frame-hz", &self.frame_hz.to_string(),
             "--region", region,
         ]
@@ -179,8 +202,15 @@ impl Setup {
         if let Some(login) = self.login_url() {
             a.extend(["--login-url".into(), login]);
         }
-        if !self.public_ip.trim().is_empty() {
-            a.extend(["--public-ip".into(), self.public_ip.trim().into()]);
+        match self.tunnels() {
+            Some(Ok(t)) if !t.is_empty() => {
+                a.extend(["--public-addr".into(), t.join(","), "--no-upnp".into()]);
+            }
+            _ => {
+                if !self.public_ip.trim().is_empty() {
+                    a.extend(["--public-ip".into(), self.public_ip.trim().into()]);
+                }
+            }
         }
         match self.mode_choice {
             ModeChoice::All => {}
@@ -194,7 +224,7 @@ impl Setup {
         if !self.echocombat {
             a.push("--no-veilnet".into());
         }
-        if !self.upnp {
+        if !self.upnp && !self.playit {
             a.push("--no-upnp".into());
         }
         let checks = match self.cheat_checks {
@@ -215,6 +245,11 @@ impl Setup {
             Parsed::Empty => p.push("Paste your config.".into()),
             Parsed::Bad(e) => p.push(e),
             Parsed::Ok(_) => {}
+        }
+        match self.tunnels() {
+            Some(Ok(t)) if t.is_empty() => p.push("Paste your playit.gg tunnel address, or turn playit.gg off.".into()),
+            Some(Err(e)) => p.push(format!("playit.gg: {e}")),
+            _ => {}
         }
         if self.udp_last() > 65535 {
             p.push("The UDP ports run past 65535.".into());
@@ -554,6 +589,11 @@ fn find_server() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Where the server writes its game servers' state every 2 s (`--status-file`).
+fn status_path() -> PathBuf {
+    exe_dir().join("server-status.json")
+}
+
 fn setup_path() -> PathBuf {
     exe_dir().join("launcher-setup.json")
 }
@@ -574,11 +614,16 @@ struct App {
     page: Page,
     settings: settings::State,
     updater: update::Updater,
+    /// The playit.gg help window is open.
+    playit_help: bool,
+    /// The status file as last read, and when.
+    servers: (Option<Instant>, Option<serde_json::Value>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Server,
+    Servers,
     Settings,
 }
 
@@ -627,6 +672,8 @@ impl App {
             page: Page::Server,
             settings: settings::State::default(),
             updater,
+            playit_help: false,
+            servers: (None, None),
         }
     }
 
@@ -735,6 +782,8 @@ impl App {
         // Any free local port: only the game servers inside the server program use it.
         let hub = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_or(7777, |a| a.port());
         let mut args = self.setup.args(&upstream, hub);
+        let _ = std::fs::remove_file(status_path());
+        args.extend(["--status-file".into(), status_path().display().to_string()]);
         if !self.setup.balance.is_empty() {
             let path = exe_dir().join("balance-settings.json");
             if let Err(e) = std::fs::write(&path, serde_json::to_string_pretty(&self.setup.balance).unwrap_or_default()) {
@@ -912,6 +961,213 @@ fn chips(ui: &mut egui::Ui, list: &[(&str, &str)], off: &mut Vec<String>) {
     });
 }
 
+
+impl App {
+    fn servers_ui(&mut self, ui: &mut egui::Ui, live: bool) {
+        if !live {
+            return hint(ui, "The server isn't running. Press Start, and its game servers show here: who is in each, their ping, the match and its score, and the lobby ID.");
+        }
+        if self.servers.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            self.servers = (Some(Instant::now()), std::fs::read_to_string(status_path()).ok().and_then(|t| serde_json::from_str(&t).ok()));
+        }
+        let Some(doc) = self.servers.1.clone() else {
+            return hint(ui, "Waiting for the server to list its game servers…");
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let age = now.saturating_sub(doc["updated"].as_u64().unwrap_or(0));
+        if age > 15 {
+            pill(ui, &format!("Not updating (last {} ago); the server may be stopped", ago(age)), AMBER);
+            ui.add_space(6.0);
+        }
+        let servers = doc["servers"].as_array().cloned().unwrap_or_default();
+        let (busy, idle): (Vec<_>, Vec<_>) = servers.iter().partition(|s| s["session"].is_object());
+        let players: usize = busy.iter().map(|s| s["session"]["players"].as_array().map_or(0, Vec::len)).sum();
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        ui.label(
+            RichText::new(format!(
+                "{} game server{} · {} in use · {} waiting · {} player{}",
+                servers.len(),
+                plural(servers.len()),
+                busy.len(),
+                idle.len(),
+                players,
+                plural(players)
+            ))
+            .color(MUTED),
+        );
+        ui.add_space(4.0);
+        if busy.is_empty() {
+            hint(ui, "No matches right now: every game server is waiting for players.");
+        }
+        for s in busy {
+            server_card(ui, s);
+            ui.add_space(10.0);
+        }
+        if !idle.is_empty() {
+            let ports: Vec<String> = idle.iter().filter_map(|s| s["port"].as_u64()).map(|p| p.to_string()).collect();
+            hint(ui, &format!("Waiting for players: UDP {}.", ports.join(", ")));
+        }
+    }
+}
+
+fn ago(secs: u64) -> String {
+    if secs < 120 {
+        format!("{secs} s")
+    } else if secs < 7200 {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{} h", secs / 3600)
+    }
+}
+
+fn clock(v: &serde_json::Value) -> Option<String> {
+    let s = v.as_f64()? as u64;
+    Some(format!("{}:{:02}", s / 60, s % 60))
+}
+
+fn team_color(team: &str) -> Color32 {
+    match team {
+        "blue" => Color32::from_rgb(90, 150, 255),
+        "orange" => Color32::from_rgb(255, 150, 60),
+        "spectator" | "moderator" => MUTED,
+        _ => TEXT,
+    }
+}
+
+fn ping_color(ms: u64) -> Color32 {
+    if ms < 90 {
+        GREEN
+    } else if ms < 160 {
+        AMBER
+    } else {
+        RED
+    }
+}
+
+/// The match's score line, if it has one (a social lobby has none).
+fn score_line(score: &serde_json::Value) -> Option<String> {
+    if score.is_null() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if let (Some(b), Some(o)) = (score["blue"].as_u64(), score["orange"].as_u64()) {
+        parts.push(format!("Blue {b} – {o} Orange"));
+    }
+    if let Some(r) = score["rounds"].as_array() {
+        let n = |i: usize| r.get(i).and_then(|v| v.as_u64()).unwrap_or(0);
+        parts.push(format!("Rounds: Blue {} – {} Orange", n(0), n(1)));
+        if let Some(round) = score["round"].as_u64() {
+            parts.push(format!("round {round}"));
+        }
+    }
+    if let Some(c) = clock(&score["clock_s"]) {
+        parts.push(format!("{c} left"));
+    }
+    if let Some(p) = score["phase"].as_str() {
+        parts.push(p.to_lowercase());
+    }
+    Some(parts.join("  ·  "))
+}
+
+fn server_card(ui: &mut egui::Ui, s: &serde_json::Value) {
+    let x = &s["session"];
+    let title = format!("Server {} · UDP {}", s["instance"].as_u64().unwrap_or(0) + 1, s["port"].as_u64().unwrap_or(0));
+    card(ui, &title, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(x["mode"].as_str().unwrap_or("?")).size(17.0).strong());
+            ui.label(RichText::new(x["map"].as_str().unwrap_or("")).color(MUTED));
+        });
+        if let Some(line) = score_line(&x["score"]) {
+            ui.label(RichText::new(line).size(15.0).color(ACCENT));
+        }
+        ui.add_space(4.0);
+        let players = x["players"].as_array().cloned().unwrap_or_default();
+        if players.is_empty() {
+            hint(ui, "Nobody in it yet.");
+        } else {
+            egui::Grid::new(("players", s["instance"].as_u64())).num_columns(3).spacing([28.0, 4.0]).striped(true).show(ui, |ui| {
+                for h in ["Player", "Team", "Ping"] {
+                    ui.label(RichText::new(h).size(12.0).color(MUTED));
+                }
+                ui.end_row();
+                for p in &players {
+                    let name = p["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("(joining)");
+                    let team = p["team"].as_str().unwrap_or("");
+                    ui.label(RichText::new(name).strong());
+                    ui.label(RichText::new(team).color(team_color(team)));
+                    match p["ping_ms"].as_u64() {
+                        Some(ms) => ui.label(RichText::new(format!("{ms} ms")).color(ping_color(ms))),
+                        None => ui.label(RichText::new("–").color(MUTED)),
+                    };
+                    ui.end_row();
+                }
+            });
+        }
+        ui.add_space(6.0);
+        let lobby = x["lobby"].as_str().unwrap_or("");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Lobby ID").color(MUTED));
+            let mut text = lobby.to_string();
+            ui.add(egui::TextEdit::singleline(&mut text).font(egui::TextStyle::Monospace).desired_width(330.0));
+            if ui.button("Copy").on_hover_text("Copy the lobby ID").clicked() {
+                ui.ctx().copy_text(lobby.to_string());
+            }
+        });
+    });
+}
+
+
+/// playit.gg tunnel addresses as typed: `host:port` or `host:first-last`,
+/// separated by commas, spaces or lines. One per game server, in order.
+fn parse_tunnels(text: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for g in text.split([',', ' ', '\n', '\r', '\t', ';']).map(str::trim).filter(|g| !g.is_empty()) {
+        let g = g.trim_start_matches("udp://");
+        let Some((host, ports)) = g.rsplit_once(':') else {
+            return Err(format!("\"{g}\" needs a port: copy the whole address, like name.gl.at.ply.gg:41234"));
+        };
+        if host.is_empty() || host.contains(['/', '&', '?', '#', '=']) {
+            return Err(format!("\"{g}\" isn't an address"));
+        }
+        let port = |p: &str| p.trim().parse::<u16>().ok().filter(|&p| p > 0);
+        let (a, b) = match ports.split_once('-') {
+            Some((a, b)) => (port(a), port(b)),
+            None => (port(ports), port(ports)),
+        };
+        let (Some(a), Some(b)) = (a, b) else {
+            return Err(format!("\"{ports}\" in \"{g}\" isn't a port"));
+        };
+        if b < a || b - a >= 128 {
+            return Err(format!("the port range in \"{g}\" must go upwards and hold at most 128 ports"));
+        }
+        out.extend((a..=b).map(|p| format!("{host}:{p}")));
+    }
+    Ok(out)
+}
+
+/// The "?" next to a setting: opens its help window.
+fn help_button(ui: &mut egui::Ui, open: &mut bool, what: &str) {
+    let b = egui::Button::new(RichText::new("?").strong().color(ACCENT)).fill(FIELD).stroke(egui::Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.6))).corner_radius(20).min_size(egui::vec2(22.0, 22.0));
+    if ui.add(b).on_hover_text(format!("How to set up {what}")).clicked() {
+        *open = !*open;
+    }
+}
+
+/// A numbered step in a help window.
+fn step(ui: &mut egui::Ui, n: u32, title: &str, body: &str) {
+    ui.horizontal_top(|ui| {
+        ui.label(RichText::new(format!("{n}")).size(16.0).strong().color(ACCENT));
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(title).strong().color(TEXT));
+            if !body.is_empty() {
+                ui.label(RichText::new(body).size(12.5).color(MUTED));
+            }
+        });
+    });
+    ui.add_space(8.0);
+}
+
 /// A label with a muted explanation under it.
 fn field_label(ui: &mut egui::Ui, label: &str, help: &str) {
     ui.vertical(|ui| {
@@ -965,6 +1221,7 @@ impl App {
             }
         });
         ui.add_space(12.0);
+        let playit_help = &mut self.playit_help;
         card(ui, "Network", |ui| {
             egui::Grid::new("net").num_columns(2).spacing([24.0, 12.0]).min_col_width(170.0).show(ui, |ui| {
                 field_label(ui, "First UDP port", &format!("Uses UDP {}–{}", s.udp_port, s.udp_last()));
@@ -973,33 +1230,78 @@ impl App {
                 field_label(ui, "Region", "");
                 ui.add(egui::TextEdit::singleline(&mut s.region).desired_width(150.0));
                 ui.end_row();
-                field_label(ui, "Public IP", "Leave empty to detect");
-                ui.add(egui::TextEdit::singleline(&mut s.public_ip).desired_width(150.0).hint_text("auto"));
+                field_label(ui, "Use playit.gg", "For when you can't open ports");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut s.playit, "");
+                    help_button(ui, playit_help, "playit.gg");
+                });
                 ui.end_row();
-                field_label(ui, "Open ports automatically", "Asks the router (UPnP)");
-                ui.checkbox(&mut s.upnp, "");
-                ui.end_row();
+                if !s.playit {
+                    field_label(ui, "Public IP", "Leave empty to detect");
+                    ui.add(egui::TextEdit::singleline(&mut s.public_ip).desired_width(150.0).hint_text("auto"));
+                    ui.end_row();
+                    field_label(ui, "Open ports automatically", "Asks the router (UPnP)");
+                    ui.checkbox(&mut s.upnp, "");
+                    ui.end_row();
+                }
             });
-            hint(ui, "Needs UPnP on in the router. It can't work behind carrier-grade NAT (Starlink, most mobile): the server log says when that's the case.");
+            if !s.playit {
+                hint(ui, "Needs UPnP on in the router. It can't work behind carrier-grade NAT (Starlink, most mobile): use playit.gg then.");
+                return;
+            }
+            ui.add_space(8.0);
+            field_label(ui, "playit.gg tunnel address", "One per game server, in order: commas or one per line");
+            ui.add(
+                egui::TextEdit::multiline(&mut s.playit_addrs)
+                    .code_editor()
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("name.gl.at.ply.gg:41234"),
+            );
+            match parse_tunnels(&s.playit_addrs) {
+                Ok(t) if t.is_empty() => {
+                    ui.horizontal(|ui| {
+                        hint(ui, "Paste the address and port playit.gg shows for your UDP tunnel. Not set up yet?");
+                        if ui.link("Show me how").clicked() {
+                            *playit_help = true;
+                        }
+                    });
+                }
+                Ok(t) => {
+                    let n = (t.len() as u32).min(s.max_games.max(1));
+                    egui::Grid::new("tunnels").num_columns(3).spacing([14.0, 3.0]).show(ui, |ui| {
+                        for (i, addr) in t.iter().take(n as usize).enumerate() {
+                            ui.label(RichText::new(format!("Game server {}", i + 1)).size(12.5).color(MUTED));
+                            ui.label(RichText::new(format!("{addr}  →  this PC, UDP {}", u32::from(s.udp_port) + i as u32)).size(12.5).color(GREEN));
+                            ui.end_row();
+                        }
+                    });
+                    if t.len() as u32 > n {
+                        hint(ui, &format!("{} more address{} than \"Game servers\" allows: raise it to use them.", t.len() as u32 - n, if t.len() as u32 - n == 1 { "" } else { "es" }));
+                    } else if s.max_games > n {
+                        hint(ui, &format!("Only {n} game server{} will run: one per tunnel. Add a tunnel for each extra one.", if n == 1 { "" } else { "s" }));
+                    }
+                    hint(ui, "Each tunnel's local port in playit.gg must match the UDP port shown. Keep the playit program running while you host.");
+                }
+                Err(e) => {
+                    ui.label(RichText::new(format!("🗙  {e}")).color(RED));
+                }
+            }
         });
     }
 
     fn games(&mut self, ui: &mut egui::Ui, live: bool) {
         let hz_before = self.setup.frame_hz;
-        let servers_before = (self.setup.max_games, self.setup.keep_running);
+        let servers_before = self.setup.game_count();
         let s = &mut self.setup;
         card(ui, "Game servers", |ui| {
             egui::Grid::new("games").num_columns(2).spacing([24.0, 12.0]).min_col_width(170.0).show(ui, |ui| {
-                field_label(ui, "Max at once", "Most game servers running together");
+                field_label(ui, "Game servers", "All of them run, waiting for players");
                 ui.add(egui::DragValue::new(&mut s.max_games).range(1..=128));
-                ui.end_row();
-                field_label(ui, "Kept running", "Waiting for players, even when empty");
-                let max = s.max_games;
-                ui.add(egui::DragValue::new(&mut s.keep_running).range(0..=max));
                 ui.end_row();
             });
             if live {
-                hint(ui, "Raising these starts more game servers at once. Lowering them stops none that already run; that takes a restart.");
+                hint(ui, "Raising this starts more game servers at once. Lowering it stops empty ones over it right away, and ones with a match once it ends.");
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1056,9 +1358,9 @@ impl App {
             self.send_frame_hz(self.setup.frame_hz);
         }
         // And starts more game servers when the numbers go up.
-        self.setup.keep_running = self.setup.keep_running.min(self.setup.max_games);
-        if (self.setup.max_games, self.setup.keep_running) != servers_before {
-            self.send_line(&format!("servers {} {}", self.setup.max_games.max(1), self.setup.keep_running));
+        let n = self.setup.game_count();
+        if n != servers_before {
+            self.send_line(&format!("servers {n} {n}"));
         }
     }
 
@@ -1073,7 +1375,7 @@ impl App {
             ui.add_space(16.0);
             let n = settings::changed_count(&self.setup.balance);
             let label = if n > 0 { format!("Settings ({n})") } else { "Settings".into() };
-            segmented(ui, &mut self.page, &[(Page::Server, "Server"), (Page::Settings, label.as_str())]);
+            segmented(ui, &mut self.page, &[(Page::Server, "Server"), (Page::Servers, "Servers"), (Page::Settings, label.as_str())]);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if live {
                     if ui.add(big_button("⏹  Stop", Color32::from_rgb(200, 70, 75))).clicked() {
@@ -1144,8 +1446,50 @@ impl App {
     }
 }
 
+impl App {
+    /// How to host through playit.gg, opened from the "?" by its setting.
+    fn playit_window(&mut self, ctx: &egui::Context) {
+        if !self.playit_help {
+            return;
+        }
+        let first = self.setup.udp_port;
+        let mut open = true;
+        egui::Window::new("Hosting with playit.gg")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                hint(ui, "playit.gg gives your server a public address and passes players' traffic to your PC, so nobody has to open ports on your router. Use it when \"Open ports automatically\" doesn't work, for example on Starlink, mobile internet, or a router you can't change.");
+                ui.add_space(10.0);
+                step(ui, 1, "Get the playit program", "Make a free account at playit.gg, then download and install the playit program for Windows and link it to your account. It runs in the background with a tray icon.");
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    ui.hyperlink_to("Open playit.gg", "https://playit.gg");
+                });
+                ui.add_space(8.0);
+                step(ui, 2, "Add a UDP tunnel", &format!("On the playit.gg website, add a tunnel with type UDP (free; TCP+UDP needs Premium). Set the local IP to 127.0.0.1 and the local port to {first}. Set the port count to how many game servers you want: the free plan allows 4 ports. Leave Proxy Protocol off."));
+                step(ui, 3, "Paste its address here", "playit.gg shows the tunnel's public address and port, e.g. name.gl.at.ply.gg:41234. Copy all of it, port included, into \"playit.gg tunnel address\".");
+                step(ui, 4, "More than one game server", &format!("With a port count above 1, the tunnel's public ports follow on from the first one, just like the local ports {first}, {}, …. Paste it as a range: name.gl.at.ply.gg:41234-41237 for 4 ports. Separate tunnels work too: paste their addresses in order of local port, separated by commas.", u32::from(first) + 1));
+                step(ui, 5, "Start the server", "Keep the playit program running the whole time you host. In the server log, the game servers show they registered; then they appear on EchoVRCE like any other.");
+                ui.separator();
+                hint(ui, "Players' ping goes through playit's relay, so it's usually a little higher than with open ports (free tunnels use playit's global network; Premium can pin a region). Works with EchoVRCE (nakama) backends; an old EchoRelay backend ignores the address.");
+                ui.add_space(6.0);
+                if ui.button("Close").clicked() {
+                    self.playit_help = false;
+                }
+            });
+        if !open {
+            self.playit_help = false;
+        }
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.playit_window(ctx);
         if self.bridge.take_quit() {
             self.stop();
             self.save();
@@ -1202,12 +1546,18 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().frame(egui::Frame::default().fill(BG).inner_margin(egui::Margin::same(20))).show(ctx, |ui| {
             // Each page keeps its own scroll position.
-            let scroll = if self.page == Page::Settings { "settings-scroll" } else { "server-scroll" };
+            let scroll = match self.page {
+                Page::Settings => "settings-scroll",
+                Page::Servers => "servers-scroll",
+                Page::Server => "server-scroll",
+            };
             egui::ScrollArea::vertical().id_salt(scroll).auto_shrink([false, false]).show(ui, |ui| {
                 // Locked while the server runs, except the frame rate (it
                 // changes running games at once).
                 if self.page == Page::Settings {
                     ui.add_enabled_ui(!live, |ui| settings::page(ui, &mut self.settings, &mut self.setup.balance));
+                } else if self.page == Page::Servers {
+                    self.servers_ui(ui, live);
                 } else if ui.available_width() >= 860.0 {
                     ui.columns(2, |c| {
                         c[0].add_enabled_ui(!live, |ui| self.connection(ui));
@@ -1329,4 +1679,24 @@ fn main() {
 
 Updating the graphics driver usually fixes this.", errors.join("
 ")));
+}
+
+#[cfg(test)]
+mod playit_tests {
+    use super::*;
+
+    #[test]
+    fn playit_addresses_become_the_servers_public_addresses() {
+        assert_eq!(parse_tunnels("a.gl.at.ply.gg:41234,\n 1.2.3.4:5000-5001").unwrap(), ["a.gl.at.ply.gg:41234", "1.2.3.4:5000", "1.2.3.4:5001"]);
+        assert!(parse_tunnels("a.gl.at.ply.gg").is_err());
+        assert!(parse_tunnels("a:x").is_err());
+        let s = Setup { config_json: "ws://h/serverdb".into(), playit: true, playit_addrs: "a:1, b:2".into(), max_games: 4, ..Setup::default() };
+        let args = s.args("ws://h/serverdb", 1);
+        let at = |k: &str| args.iter().position(|a| a == k).map(|i| args[i + 1].clone());
+        assert_eq!(at("--public-addr").as_deref(), Some("a:1,b:2"));
+        assert_eq!(at("--max-instances").as_deref(), Some("2"));
+        assert_eq!(at("--min-idle").as_deref(), Some("2"));
+        assert!(args.iter().any(|a| a == "--no-upnp") && !args.iter().any(|a| a == "--public-ip"));
+        assert!(Setup { playit_addrs: String::new(), ..s }.problems().iter().any(|p| p.contains("playit")));
+    }
 }
