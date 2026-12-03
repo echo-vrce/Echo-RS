@@ -3,6 +3,26 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.4.0 (2026-12-03)
+
+### Changes
+- Hosting through playit.gg
+  - Launcher: a "Use playit.gg" option for when ports can't be opened
+    (Starlink, mobile, carrier-grade NAT). Paste the UDP tunnel's address;
+    the ? next to it explains how to set the tunnel up.
+  - Server: `--public-addr host:port[,…]` (or `host:first-last`) tells
+    EchoVRCE where players reach each game server; one game server per
+    address, UPnP off.
+- Launcher: a Servers tab shows every running match: mode, map, score,
+  players with team and ping, and a copyable lobby ID (from the server's new
+  `--status-file`).
+- Launcher: "Max at once" and "Kept running" are one setting, Game servers:
+  all of them run, waiting for players.
+- Launcher: faster player updates are on by default.
+- Players are no longer kicked when the backend reports it lost their
+  connection to it (reject code Disconnected).
+- Combat, Fission: the pillars rise when shot.
+
 ## 0.3.9 (2026-12-01)
 
 ### Changes
