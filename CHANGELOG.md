@@ -3,6 +3,21 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.4.1 (2026-12-04)
+
+### Changes
+- Teams hold 5 players. A private match let a joiner onto a team of up to
+  8: a sixth player spawned in the middle of the arena and was missing from
+  the scoreboard. A joiner whose team is full now plays on the other team, or
+  watches if both are full; switching onto a full team is refused.
+- New "Allow 8v8" option (launcher; server `--allow-8v8`): up to 8 a team.
+  Players past the fifth share their team's five spawn points; the game's
+  scoreboard still lists five a team.
+- A player left past a team's fifth place moves into the first place that
+  frees up, so the scoreboard lists them again.
+- Pausing and unpausing a private match no longer leaves the scoreboard at
+  zero until play resumes.
+
 ## 0.4.0 (2026-12-03)
 
 ### Changes
