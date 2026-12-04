@@ -155,6 +155,11 @@ struct Args {
     #[arg(long, env = "ERS_NO_UNLOCK_ALL")]
     no_unlock_all: bool,
 
+    /// Allow up to 8 players a team (8v8) instead of 5. Players past the
+    /// fifth share their team's five spawn points.
+    #[arg(long, env = "ERS_ALLOW_8V8")]
+    allow_8v8: bool,
+
     /// Game frames per second (replication, the disc, match rules), 10 to
     /// 240. The client's own 120 Hz frame clock is separate and unchanged.
     #[arg(long, env = "ERS_FRAME_HZ", default_value_t = 120, value_parser = clap::value_parser!(u64).range(10..=240))]
@@ -388,6 +393,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     engine::session::set_frame_hz(args.frame_hz);
+    engine::session::set_allow_8v8(args.allow_8v8);
     // The launcher changes a running server by writing lines to its stdin:
     // `frame-hz N`, `servers MAX KEPT` (most at once, kept running), and
     // `drain` (for an update: lock running matches, stop the idle servers,

@@ -102,6 +102,9 @@ struct Setup {
     /// under a new name, so setups saved while it was off by default get it).
     #[serde(default = "yes", rename = "faster_player_updates")]
     event_drive: bool,
+    /// Up to 8 players a team instead of 5 (`--allow-8v8`).
+    #[serde(default)]
+    allow_8v8: bool,
 }
 
 impl Default for Setup {
@@ -126,6 +129,7 @@ impl Default for Setup {
             auto_update: true,
             debug_log: false,
             event_drive: true,
+            allow_8v8: false,
         }
     }
 }
@@ -235,6 +239,9 @@ impl Setup {
         a.extend(["--cheat-checks".into(), checks.into()]);
         if self.event_drive {
             a.extend(["--drive".into(), "event".into()]);
+        }
+        if self.allow_8v8 {
+            a.push("--allow-8v8".into());
         }
         a
     }
@@ -1316,6 +1323,9 @@ impl App {
             ui.add_enabled_ui(!live, |ui| {
                 ui.checkbox(&mut s.echocombat, RichText::new("EchoCombat").strong());
                 hint(ui, "Answers the EchoCombat mod. Off, players with the mod get stock Combat: its new gear is hidden.");
+                ui.add_space(8.0);
+                ui.checkbox(&mut s.allow_8v8, RichText::new("Allow 8v8").strong());
+                hint(ui, "Up to 8 players a team instead of 5. The 6th to 8th share their team's five spawn points, and the in-game scoreboard may only list five a team. Off, a joiner whose team is full plays on the other team, or watches if both are full. Takes effect at the next start.");
                 ui.add_space(8.0);
                 ui.checkbox(&mut s.debug_log, RichText::new("Debug logging").strong());
                 hint(ui, "Logs every grab, ping and packet summary. Only for tracking down a problem: it is the heaviest work the server does and fills the log fast. Takes effect at the next start.");

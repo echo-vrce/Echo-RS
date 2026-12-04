@@ -31,6 +31,19 @@ pub fn frame_hz() -> u64 {
     FRAME_HZ_V.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Players a team may have: 5 (native's 5v5), or 8 with `--allow-8v8`.
+static MAX_PER_TEAM_V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(5);
+/// Spawn points each team has in the level: players past them share these.
+const TEAM_SPAWNS: u16 = 5;
+
+pub fn max_per_team() -> usize {
+    MAX_PER_TEAM_V.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_allow_8v8(on: bool) {
+    MAX_PER_TEAM_V.store(if on { 8 } else { 5 }, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub const MIN_FRAME_HZ: u64 = 10;
 pub const MAX_FRAME_HZ: u64 = 240;
 /// Native public servers' wire rate; comp servers run 180. Below this the
@@ -562,6 +575,11 @@ struct Arena {
     delegated: bool,
     /// Match over: send the top awards on the next tick.
     awards_due: bool,
+    /// Frames until the stats go out again, out of their 3 s cadence (0:
+    /// none due). A pause and an unpause's round restart clear the clients'
+    /// scoreboards, and the rules clock that paces the stats stands still
+    /// until the resume count is over.
+    stats_soon: u32,
     /// Low nibble of the disc state word. Clients count it up themselves
     /// (grabs, throws) and snap to the server's disc only when the server's
     /// count is ahead of theirs, so native publishes the holder's count + 1.
@@ -663,6 +681,7 @@ impl Arena {
             disc_touch: None,
             delegated: false,
             awards_due: false,
+            stats_soon: 0,
             disc_resets: 0,
             granted: u32::MAX,
             holder_state: None,
@@ -2553,15 +2572,27 @@ impl Session {
         let team = if social {
             TEAM_SOCIAL
         } else {
+            // Joiners past a full team (`max_per_team`) play on the other
+            // team or watch.
+            let room = |n: usize| n < max_per_team();
+            let pick = if room(b) && (b <= o || !room(o)) {
+                TEAM_BLUE
+            } else if room(o) {
+                TEAM_ORANGE
+            } else {
+                TEAM_SPECTATOR
+            };
             match p.requested_team {
                 Some(t @ (TEAM_BLUE | TEAM_ORANGE)) if self.team_ok(addr, t) => t,
-                Some(t @ (TEAM_BLUE | TEAM_ORANGE)) if (if t == TEAM_BLUE { b } else { o }) < 8 => {
-                    info!(%addr, asked = t, blue = b, orange = o, "public match: joiner put on the smaller team");
-                    if b <= o { TEAM_BLUE } else { TEAM_ORANGE }
-                }
                 Some(t @ (TEAM_SPECTATOR | TEAM_MODERATOR)) => t,
-                _ if b <= o => TEAM_BLUE,
-                _ => TEAM_ORANGE,
+                asked => {
+                    if pick == TEAM_SPECTATOR {
+                        info!(%addr, blue = b, orange = o, "both teams full: the joiner watches");
+                    } else if asked.is_some() {
+                        info!(%addr, ?asked, blue = b, orange = o, team = pick, "joiner's team full or bigger: put on the other");
+                    }
+                    pick
+                }
             }
         };
         let used: Vec<u16> = self.peers.values().filter(|q| q.stage == Stage::Joined && q.team == team).map(|q| q.team_slot).collect();
@@ -2591,7 +2622,11 @@ impl Session {
             by_slot = vec![serde_json::Value::Null; max + 1];
             for p in self.peers.values().filter(|p| p.stage == Stage::Joined) {
                 if let Some(s) = p.slot {
-                    by_slot[s] = serde_json::json!({"team": p.team, "teamslot": p.team_slot});
+                    // The game spawns a player at their team slot's spawn
+                    // point; the level has five per team, so in an 8v8 the
+                    // 6th to 8th share the first ones (slot 5 or past has
+                    // none: they appeared in the middle, unteamed).
+                    by_slot[s] = serde_json::json!({"team": p.team, "teamslot": p.team_slot % TEAM_SPAWNS});
                 }
             }
         }
@@ -3884,6 +3919,7 @@ impl Session {
 
         if self.roster_dirty {
             self.roster_dirty = false;
+            self.compact_team_slots();
             self.publish_owner_state();
         }
         // Who may hurt whom (splash, shots, stun fields) follows the teams.
@@ -4476,7 +4512,17 @@ impl Session {
                 p.extra.possession_run = 0;
             }
         }
-        if matches!(self.arena.phase, Phase::Playing | Phase::Goal) && f % (3 * frame_hz()) == 0 {
+        // Every 3 s of play. While time stands still (paused, or counting
+        // back in) the rules frame doesn't move, so the wire frame paces
+        // them instead: otherwise a pause begun on a stats frame would send
+        // them every frame until play resumed.
+        let stats_phase = matches!(self.arena.phase, Phase::Playing | Phase::Goal);
+        let paced = if frozen { wf % (3 * frame_hz()) == 0 } else { f % (3 * frame_hz()) == 0 };
+        let soon = self.arena.stats_soon > 0 && {
+            self.arena.stats_soon -= 1;
+            self.arena.stats_soon == 0
+        };
+        if stats_phase && (paced || soon) {
             self.send_stats();
         }
         if std::mem::take(&mut self.arena.awards_due) {
@@ -5799,6 +5845,7 @@ impl Session {
             a.soon.push(Act::Var(VAR_RESUME_COUNT, Val::F32(RESUME_SECS)));
             a.soon.push(Act::Flag(VAR_ROUND_BEGUN, 1));
             a.soon.push(Act::Flag(VAR_LAUNCH_GATES, 1));
+            a.stats_soon = (frame_hz() / 2) as u32;
             self.send_event(EV_PAUSED, MOD_MATCH);
         } else {
             info!(team, "private match: unpause");
@@ -5812,6 +5859,9 @@ impl Session {
             a.set_flag(VAR_ROUND_BEGUN, begun);
             a.soon.push(Act::Flag(VAR_LAUNCH_GATES, gates));
             a.soon.push(Act::Event(EV_REALLY_RESTART, u64::MAX, FILTER_ALL));
+            // The round restart clears the clients' scoreboards: fill them
+            // again right after, not once the resume count is over.
+            a.stats_soon = (frame_hz() / 2) as u32;
             self.send_event(EV_ROUND_RESTART, MOD_MATCH);
         }
     }
@@ -5893,7 +5943,28 @@ impl Session {
     fn team_ok(&self, who: SocketAddr, team: u8) -> bool {
         let n = |t: u8| self.peers.iter().filter(|(a, q)| **a != who && q.stage == Stage::Joined && q.team == t).count();
         let other = if team == TEAM_BLUE { TEAM_ORANGE } else { TEAM_BLUE };
-        n(team) < 8 && (!self.public_match() || n(team) <= n(other))
+        n(team) < max_per_team() && (!self.public_match() || n(team) <= n(other))
+    }
+
+    /// Players in team slot 5 or past (joined as a team's sixth, or moved
+    /// onto a full team) take a free slot under 5 once one opens. The
+    /// game's scoreboard has a row for slots 0 to 4 only, and spawns by
+    /// slot: left past them, a player was missing from the scoreboard for
+    /// the rest of the match even after the team shrank.
+    fn compact_team_slots(&mut self) {
+        for team in [TEAM_BLUE, TEAM_ORANGE] {
+            let mut over: Vec<(u16, SocketAddr)> =
+                self.peers.iter().filter(|(_, p)| p.stage == Stage::Joined && p.team == team && p.team_slot >= TEAM_SPAWNS).map(|(a, p)| (p.team_slot, *a)).collect();
+            over.sort();
+            for (old, a) in over {
+                let used: Vec<u16> = self.peers.values().filter(|q| q.stage == Stage::Joined && q.team == team).map(|q| q.team_slot).collect();
+                let Some(free) = (0..TEAM_SPAWNS).find(|s| !used.contains(s)) else { break };
+                if let Some(p) = self.peers.get_mut(&a) {
+                    info!(addr = %a, team, from = old, to = free, "team slot freed: player moved up into the scoreboard");
+                    p.team_slot = free;
+                }
+            }
+        }
     }
 
     /// `from` (in `slot`) onto `want`, told to everyone.
@@ -6470,6 +6541,99 @@ mod server_mute_tests {
         assert_eq!((v["score"]["blue"].as_u64(), v["score"]["orange"].as_u64()), (Some(2), Some(3)));
         assert_eq!(v["players"][0]["name"], "Kitty");
         assert_eq!(v["players"][0]["team"], "orange");
+    }
+
+    /// A sixth player left in team slot 5 moves into the first slot that
+    /// frees up, so the scoreboard lists them again.
+    #[test]
+    fn a_sixth_player_moves_up_when_a_slot_frees() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: crate::sns::symbol("echo_arena_private"), level: msg::LEVEL_ARENA };
+        let mut s = Session::new(info, 1);
+        for (i, ts) in [(1u128, 0u16), (2, 2), (3, 5), (4, 6)] {
+            let mut p = joined_peer(Uuid::from_u128(i));
+            p.team = TEAM_BLUE;
+            p.team_slot = ts;
+            s.peers.insert(format!("10.0.0.{i}:1").parse().unwrap(), p);
+        }
+        s.compact_team_slots();
+        let slot = |i: u8| s.peers[&format!("10.0.0.{i}:1").parse::<SocketAddr>().unwrap()].team_slot;
+        assert_eq!((slot(1), slot(2), slot(3), slot(4)), (0, 2, 1, 3));
+    }
+
+    /// Players past a team's five spawn points share them (the game has
+    /// no spawn for team slot 5 and up), still on their own team.
+    #[test]
+    fn players_past_the_fifth_share_the_teams_spawn_points() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: crate::sns::symbol("echo_arena_private"), level: msg::LEVEL_ARENA };
+        let mut s = Session::new(info, 1);
+        let mut p = joined_peer(Uuid::from_u128(1));
+        p.slot = Some(0);
+        p.team = TEAM_ORANGE;
+        p.team_slot = 6;
+        s.peers.insert("10.0.0.1:1".parse().unwrap(), p);
+        let st = s.owner_state();
+        let v: serde_json::Value = serde_json::from_slice(&st[1..st.len() - 1]).unwrap();
+        assert_eq!(v["user"][0]["team"], TEAM_ORANGE);
+        assert_eq!(v["user"][0]["teamslot"], 1);
+    }
+
+    /// A private match: a joiner asking for a full team (5) plays on the
+    /// other one; with both full they watch.
+    #[test]
+    fn no_team_gets_a_sixth_player() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: crate::sns::symbol("echo_arena_private"), level: msg::LEVEL_ARENA };
+        let mut s = Session::new(info, 1);
+        let join = |s: &mut Session, i: u128, team: u8| -> u8 {
+            let a: SocketAddr = format!("10.0.0.{i}:1").parse().unwrap();
+            let mut p = joined_peer(Uuid::from_u128(i));
+            p.requested_team = Some(team);
+            p.team = TEAM_SPECTATOR;
+            s.peers.insert(a, p);
+            s.assign_team(a);
+            s.peers[&a].team
+        };
+        for i in 1..=5 {
+            assert_eq!(join(&mut s, i, TEAM_BLUE), TEAM_BLUE);
+        }
+        assert_eq!(join(&mut s, 6, TEAM_BLUE), TEAM_ORANGE, "blue is full");
+        for i in 7..=10 {
+            assert_eq!(join(&mut s, i, TEAM_ORANGE), TEAM_ORANGE);
+        }
+        assert_eq!(join(&mut s, 11, TEAM_BLUE), TEAM_SPECTATOR, "both full");
+        assert!(!s.team_ok("10.0.0.11:1".parse().unwrap(), TEAM_ORANGE), "and can't switch onto a full team");
+    }
+
+    /// A pause, and an unpause's round restart, clear the clients'
+    /// scoreboards: the stats go out again half a second after each, while
+    /// the rules clock stands still, and only every 3 s, not every frame.
+    #[test]
+    fn the_scoreboard_is_filled_again_after_a_pause_and_an_unpause() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: crate::sns::symbol("echo_arena_private"), level: msg::LEVEL_ARENA };
+        let mut s = Session::new(info, 1);
+        let a: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        let mut p = joined_peer(Uuid::from_u128(1));
+        p.slot = Some(0);
+        p.team = TEAM_BLUE;
+        p.stats.add(Stat::Points, 2);
+        s.peers.insert(a, p);
+        s.arena.phase = Phase::Playing;
+        let hz = frame_hz();
+        // Paused on a stats frame: the old cadence sent them every frame.
+        s.arena.tick = 3 * hz;
+        s.wire_frame = 1;
+        s.toggle_pause(TEAM_BLUE);
+        let stats_sent = |s: &mut Session, frames: u64| -> usize {
+            s.peers.get_mut(&a).unwrap().t.queued_reliable.clear();
+            for _ in 0..frames {
+                s.wire_frame += 1;
+                s.arena_rules();
+            }
+            s.peers[&a].t.queued_reliable.iter().filter(|m| m.0 == STAT_UPDATE).count()
+        };
+        assert_eq!(stats_sent(&mut s, hz), 1, "once, half a second after the pause");
+        s.toggle_pause(TEAM_BLUE);
+        assert_eq!(stats_sent(&mut s, hz), 1, "and after the unpause, during the resume count");
+        assert_eq!(s.arena.tick, 3 * hz, "the rules clock stood still");
     }
 
     #[test]
