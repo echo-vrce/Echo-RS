@@ -76,9 +76,8 @@ pub struct ArenaExtra {
 impl ArenaExtra {
     /// A goal of theirs: `goals` is their total with it.
     pub fn goal(&mut self, points: u32, goal_type: u16, goals: u32) {
-        match points {
-            3 => self.three_point_goals += 1,
-            _ => {}
+        if points >= 3 {
+            self.three_point_goals += 1;
         }
         if points == 1 || goal_type == GOAL_SLAM_DUNK {
             self.dunks += 1;
@@ -151,6 +150,29 @@ pub const GOAL_RADIUS: i32 = 1_400;
 /// Native's one recorded 3-pointer was thrown from 8.86 m and its 2-pointer
 /// from 0.53 m; the true line is unrecorded, so this is an estimate.
 pub const THREE_POINT_MM: f32 = 7_000.0;
+/// From this far out a goal is in zone 2 (the host's pick, 2026-12-05).
+/// Native's zones are three spheres around each goal from the level's data
+/// (echovr.exe 0x140911220: inside the first is zone 0, the second zone 1,
+/// else zone 2); their sizes are unrecorded.
+pub const ZONE_2_MM: f32 = 55_000.0;
+
+/// The scoring zone of a goal thrown from `distance_m` away: 0 inside
+/// `THREE_POINT_MM`, 2 from `ZONE_2_MM`, else 1.
+pub fn zone_of(distance_m: f32) -> usize {
+    let mm = distance_m * 1000.0;
+    if mm >= ZONE_2_MM {
+        2
+    } else if mm >= THREE_POINT_MM {
+        1
+    } else {
+        0
+    }
+}
+
+/// A goal's points from its zone, as the arena rules set them.
+fn zone_points(zone: usize) -> u32 {
+    super::msg::arena_public().zone_points[zone]
+}
 /// An assist: the scorer's teammate handed off to the scorer this recently.
 pub const ASSIST_WINDOW_US: u64 = 10_000_000;
 /// Free flight: at least this fast (mm/ms == m/s)...
@@ -565,7 +587,7 @@ impl DiscTracker {
         let speed = self.velocity(0).map(len).unwrap_or(0.0);
         // A slam dunk (the disc still in a hand) has no disc speed and no
         // distance: the hand's own speed is not the disc's.
-        let mut info = GoalInfo { points: 2, goal_type: GOAL_SLAM_DUNK, assister: None, scorer: None, speed: 0.0, distance: 0.0 };
+        let mut info = GoalInfo { points: zone_points(0), goal_type: GOAL_SLAM_DUNK, assister: None, scorer: None, speed: 0.0, distance: 0.0 };
         let Some((scorer, team)) = self.owner else { return info };
         if self.bumper(scoring_team)
             && let Some((thrower, _, start)) = self.bumped
@@ -574,8 +596,9 @@ impl DiscTracker {
             // goal, measured from the throw's release.
             info.speed = speed;
             info.distance = len(sub(at, start)) / 1000.0;
-            let long = info.distance * 1000.0 >= THREE_POINT_MM;
-            info.points = if long { 3 } else { 2 };
+            let zone = zone_of(info.distance);
+            let long = zone > 0;
+            info.points = zone_points(zone);
             info.goal_type = if long { GOAL_LONG_BUMPER_SHOT } else { GOAL_BUMPER_SHOT };
             info.scorer = Some(thrower);
             self.credits.push((thrower, Stat::ShotsOnGoal));
@@ -592,10 +615,9 @@ impl DiscTracker {
         if let Some(f) = self.flight.filter(|f| f.thrower == scorer) {
             info.speed = speed;
             info.distance = len(sub(at, f.start)) / 1000.0;
-            let long = info.distance * 1000.0 >= THREE_POINT_MM;
-            if long {
-                info.points = 3;
-            }
+            let zone = zone_of(info.distance);
+            let long = zone > 0;
+            info.points = zone_points(zone);
             // Native's list: slam dunk, inside, long, bounce, long bounce,
             // headbutt, long headbutt (bumper shots need the level: not told apart).
             info.goal_type = match (f.hit, f.bounced, long) {
@@ -754,6 +776,28 @@ mod tests {
         let pts = t.credits.iter().filter(|c| c.1 == Stat::Points).count();
         assert_eq!(pts, 3);
         assert_eq!(t.credits.iter().filter(|c| c.1 == Stat::ShotsOnGoal).count(), 1);
+    }
+
+    /// Zones: under 7 m, 7 m to 55 m, 55 m and beyond.
+    #[test]
+    fn zones_by_distance() {
+        assert_eq!(zone_of(0.5), 0);
+        assert_eq!(zone_of(6.99), 0);
+        assert_eq!(zone_of(7.0), 1);
+        assert_eq!(zone_of(54.9), 1);
+        assert_eq!(zone_of(55.0), 2);
+        assert_eq!(zone_of(70.0), 2);
+    }
+
+    /// A 60 m throw scores zone 2's points (stock 3) as a long shot.
+    #[test]
+    fn a_sixty_metre_goal_is_zone_two() {
+        let mut t = DiscTracker::new();
+        let ts = hold(&mut t, 0, 1, 0, [0, 0, -24_000], 10);
+        let (ts, _) = fly(&mut t, ts, 1, 0, [0, 0, -24_000], [0, 0, 1_000], 60);
+        let g = t.goal(ts, [0, 0, 36_000], 0);
+        assert!(g.distance >= 55.0, "{g:?}");
+        assert_eq!((g.points, g.goal_type), (crate::engine::msg::arena_public().zone_points[2], GOAL_LONG_SHOT), "{g:?}");
     }
 
     #[test]

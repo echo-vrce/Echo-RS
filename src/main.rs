@@ -159,6 +159,10 @@ struct Args {
     /// fifth share their team's five spawn points.
     #[arg(long, env = "ERS_ALLOW_8V8")]
     allow_8v8: bool,
+    /// Players whose voice no one hears, by platform id (`OVR_ORG-123`,
+    /// comma-separated). `mute ID` / `unmute ID` on stdin change it live.
+    #[arg(long, env = "ERS_MUTED", value_delimiter = ',')]
+    muted: Vec<String>,
 
     /// Game frames per second (replication, the disc, match rules), 10 to
     /// 240. The client's own 120 Hz frame clock is separate and unchanged.
@@ -394,15 +398,30 @@ async fn main() -> Result<()> {
     }
     engine::session::set_frame_hz(args.frame_hz);
     engine::session::set_allow_8v8(args.allow_8v8);
+    for id in args.muted.iter().filter(|s| !s.trim().is_empty()) {
+        match engine::session::set_server_mute(id, true) {
+            Some(_) => info!(id = id.trim(), "voice muted server-wide"),
+            None => warn!(id = id.trim(), "--muted: not a player id (like OVR_ORG-123)"),
+        }
+    }
     // The launcher changes a running server by writing lines to its stdin:
-    // `frame-hz N`, `servers MAX KEPT` (most at once, kept running), and
+    // `frame-hz N`, `servers MAX KEPT` (most at once, kept running),
     // `drain` (for an update: lock running matches, stop the idle servers,
-    // and exit once every one is empty).
+    // and exit once every one is empty), and `mute ID` / `unmute ID` (a
+    // player's voice, for everyone on the server).
     let (limits_tx, mut limits_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, usize)>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
             let Ok(line) = line else { break };
             let mut w = line.split_whitespace();
+            if let (Some(cmd @ ("mute" | "unmute")), Some(id)) = (line.split_whitespace().next(), line.split_whitespace().nth(1)) {
+                let on = cmd == "mute";
+                match engine::session::set_server_mute(id, on) {
+                    Some(changed) => tracing::info!(id, muted = on, changed, "server-wide voice mute"),
+                    None => tracing::warn!(id, "{cmd}: not a player id (like OVR_ORG-123)"),
+                }
+                continue;
+            }
             match (w.next(), w.next().and_then(|n| n.parse::<u64>().ok()), w.next().and_then(|n| n.parse::<u64>().ok())) {
                 (Some("frame-hz"), Some(n), _) => {
                     let hz = engine::session::set_frame_hz(n);

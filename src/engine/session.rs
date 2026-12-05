@@ -31,6 +31,25 @@ pub fn frame_hz() -> u64 {
     FRAME_HZ_V.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Players whose voice no one on this server hears, by platform id
+/// (`--muted`, and `mute ID` / `unmute ID` while running): every match, every
+/// lounge, whichever they join next. Their own hearing is untouched.
+static MUTED_IDS: std::sync::RwLock<Option<HashSet<[u64; 2]>>> = std::sync::RwLock::new(None);
+
+/// Mutes or unmutes a player's voice on the whole server by their id
+/// (`OVR_ORG-123`). `None`: not an id; else whether it changed anything.
+pub fn set_server_mute(id: &str, muted: bool) -> Option<bool> {
+    let x = crate::sns::XpId::parse(id.trim())?;
+    let mut g = MUTED_IDS.write().expect("muted ids");
+    let set = g.get_or_insert_with(HashSet::new);
+    Some(if muted { set.insert([x.platform, x.account]) } else { set.remove(&[x.platform, x.account]) })
+}
+
+fn server_muted(xpid: Option<[u64; 2]>) -> bool {
+    let Some(x) = xpid else { return false };
+    MUTED_IDS.read().expect("muted ids").as_ref().is_some_and(|s| s.contains(&x))
+}
+
 /// Players a team may have: 5 (native's 5v5), or 8 with `--allow-8v8`.
 static MAX_PER_TEAM_V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(5);
 /// Spawn points each team has in the level: players past them share these.
@@ -904,7 +923,6 @@ impl Arena {
         self.at(e, Act::Phase(Phase::Launch));
         self.at(e, Act::State(ST_GOAL[6]));
         self.at(e, Act::Flag(VAR_TUNNEL_DOORS, 1));
-        self.announce_round_start(e);
         self.at(e + 1, Act::State(ST_GOAL[7]));
         self.at(e + 1, Act::Flag(VAR_ROUND_BEGUN, 1));
         self.at(e + 2, Act::State(ST_PRE_LAUNCH_ENTER));
@@ -1027,7 +1045,6 @@ impl Arena {
         self.at(r, ev(EV_ROUND_START, MOD_MATCH, FILTER_ALL));
         self.at(r + 1, Act::State(ST_GOAL[4]));
         self.at(r + 1, Act::Flag(VAR_TUNNEL_DOORS, 1));
-        self.announce_round_start(r + 1);
         self.at(r + 2, Act::State(ST_GOAL[5]));
         self.at(r + 2, Act::Flag(VAR_ROUND_BEGUN, 1));
         self.at(r + 3, Act::State(ST_GOAL[6]));
@@ -1303,7 +1320,6 @@ impl Arena {
         self.at(e, Act::Phase(Phase::Launch));
         self.at(e, Act::State(ST_GOAL[6]));
         self.at(e, Act::Flag(VAR_TUNNEL_DOORS, 1));
-        self.announce_round_start(e);
         self.at(e + 1, Act::State(ST_GOAL[7]));
         self.at(e + 1, Act::Flag(VAR_ROUND_BEGUN, 1));
         self.at(e + 2, Act::State(ST_PRE_LAUNCH_ENTER));
@@ -1321,13 +1337,6 @@ impl Arena {
         let first = if match_over { an::pick_cue(&[&an::MATCH_OVER]) } else { EV_ANNOUNCER_ROUND_OVER };
         self.at(f + frame_hz() * 5 / 2, say(first));
         self.at(f + frame_hz() * 9 / 2, say(an::result(blue_vs_orange)));
-    }
-
-    /// A round start line just before the doors to the launchers open at `doors`.
-    fn announce_round_start(&mut self, doors: u64) {
-        use super::announcer as an;
-        let lead = (an::ROUND_START_LEAD_S * frame_hz() as f32) as u64;
-        self.at(doors.saturating_sub(lead).max(self.tick), Act::Event(an::pick_cue(&[&an::ROUND_START]), MOD_ANNOUNCER, FILTER_ALL_ALT));
     }
 
     fn end_match(&mut self, f: u64) {
@@ -1859,7 +1868,7 @@ impl Session {
 
     /// Whether the peer at this address is server-muted.
     fn is_muted(&self, from: SocketAddr) -> bool {
-        !self.muted.is_empty() && self.peers.get(&from).is_some_and(|p| self.muted.contains(&p.entrant_id))
+        self.peers.get(&from).is_some_and(|p| (!self.muted.is_empty() && self.muted.contains(&p.entrant_id)) || server_muted(p.xpid))
     }
 
     pub fn player_count(&self) -> usize {
@@ -1891,6 +1900,8 @@ impl Session {
                     "name": String::from_utf8_lossy(name),
                     "team": team,
                     "ping_ms": p.t.rtt_us().map(|u| (u + 500) / 1000),
+                    "id": p.xpid.map(|x| crate::sns::XpId { platform: x[0], account: x[1] }.token()),
+                    "muted": (!self.muted.is_empty() && self.muted.contains(&p.entrant_id)) || server_muted(p.xpid),
                 })
             })
             .collect();
@@ -6394,6 +6405,32 @@ mod server_mute_tests {
         assert_eq!(heard(&s, b), 1, "lifted mute relays again");
     }
 
+    /// A server-wide mute by player id (the VM app's right click): their
+    /// voice reaches no one, in any session; unmuting lets it through again.
+    #[test]
+    fn a_server_wide_mute_drops_that_players_voice() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: 0, level: msg::LEVEL_SOCIAL };
+        let mut s = Session::new(info, 1);
+        let (a, b): (SocketAddr, SocketAddr) = ("10.0.0.1:1".parse().unwrap(), "10.0.0.2:1".parse().unwrap());
+        s.peers.insert(a, joined_peer(Uuid::from_u128(11)));
+        s.peers.insert(b, joined_peer(Uuid::from_u128(12)));
+        // Platform 4 is OVR_ORG; an account no other test uses.
+        s.peers.get_mut(&a).unwrap().xpid = Some([4, 987_654_321_001]);
+        let heard = |s: &Session, at: SocketAddr| s.peers[&at].t.queued_mailbox.iter().filter(|m| m.0 == VOIP).count();
+
+        assert_eq!(set_server_mute("OVR_ORG-987654321001", true), Some(true));
+        assert_eq!(set_server_mute("not an id", true), None);
+        s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
+        assert_eq!(heard(&s, b), 0, "muted voice dropped");
+        assert_eq!(s.status()["players"].as_array().unwrap().iter().filter(|p| p["muted"] == true).count(), 1);
+        s.on_mailbox(b, VOIP, 0, &[1, 2, 3]);
+        assert_eq!(heard(&s, a), 1, "the muted player still hears others");
+
+        assert_eq!(set_server_mute("OVR_ORG-987654321001", false), Some(true));
+        s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
+        assert_eq!(heard(&s, b), 1, "unmuted voice relays again");
+    }
+
     /// Team-only voice: on (a private match's default) teammates hear each
     /// other and the other team does not, through every round; once the
     /// match is over everyone hears everyone. Off, voice reaches all.
@@ -7261,27 +7298,23 @@ mod arena_end_tests {
         assert!(!said(&b).contains(&EV_ANNOUNCER_ROUND_OVER));
     }
 
-    /// Every start (public, private, next round) says a round start line
-    /// just before the doors to the launchers open.
+    /// No start (public, private, next round) says a round start line of
+    /// its own: the client's "Round starting in..." count covers it (host,
+    /// 2026-12-05). Native's "Teams have cleared the launchers!" stays.
     #[test]
-    fn round_start_line_comes_just_before_the_doors_open() {
-        use super::super::announcer as an;
-        let starts: Vec<u64> = an::ROUND_START.iter().map(|c| c.symbol()).collect();
+    fn starts_add_no_round_start_line() {
+        let ours: Vec<u64> = ["A", "B", "C", "D", "E"].iter().map(|v| crate::sns::symbol(&format!("MP_ANNOUNCER_0050{v}_ROUND_START"))).collect();
         let check = |a: &Arena| {
-            let doors = a.schedule.iter().find(|(_, x)| matches!(x, Act::Flag(h, 1) if *h == VAR_TUNNEL_DOORS)).map(|(t, _)| *t).expect("doors open");
-            let line = a.schedule.iter().find(|(_, x)| matches!(x, Act::Event(s, m, _) if *m == MOD_ANNOUNCER && starts.contains(s))).map(|(t, _)| *t).expect("round start line");
-            assert_eq!(doors - line, (an::ROUND_START_LEAD_S * frame_hz() as f32) as u64);
+            assert!(!a.schedule.iter().any(|(_, x)| matches!(x, Act::Event(s, m, _) if *m == MOD_ANNOUNCER && ours.contains(s))));
         };
         let mut a = Arena::new(1, false);
-        a.tick = 100;
         a.start_round(100);
         check(&a);
+        assert!(a.schedule.iter().any(|(_, x)| matches!(x, Act::Event(s, _, _) if *s == EV_ANNOUNCER_LAUNCHERS_CLEARED)));
         let mut b = Arena::new(1, true);
-        b.tick = 100;
         b.private_start(100);
         check(&b);
         let mut c = Arena::new(1, true);
-        c.tick = 100;
         c.next_round(100);
         check(&c);
     }

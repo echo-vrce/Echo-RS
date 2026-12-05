@@ -324,11 +324,14 @@ pub struct ArenaPublic {
     /// Team-only voice in public matches (`team_only_voice_public`, off
     /// unless the host turns it on).
     pub team_voice: bool,
+    /// Points a goal is worth from each scoring zone (`zone_0/1/2_point_value`:
+    /// stock 2, 3, 3). See `stats::zone_of` for where the zones are.
+    pub zone_points: [u32; 3],
 }
 
 impl Default for ArenaPublic {
     fn default() -> Self {
-        Self { round_secs: 300.0, pre_match_secs: 45.0, launch_secs: 15.0, mercy_margin: 12, self_goals: false, sudden_death: true, sd_round_secs: 120.0, sd_regulation_over_secs: 0.0, sd_round_over_secs: 5.0, goalie_advantage: false, goalie_window_ms: 150.0, team_voice: false }
+        Self { round_secs: 300.0, pre_match_secs: 45.0, launch_secs: 15.0, mercy_margin: 12, self_goals: false, sudden_death: true, sd_round_secs: 120.0, sd_regulation_over_secs: 0.0, sd_round_over_secs: 5.0, goalie_advantage: false, goalie_window_ms: 150.0, team_voice: false, zone_points: [2, 3, 3] }
     }
 }
 
@@ -350,6 +353,7 @@ impl ArenaPublic {
             goalie_advantage: server_arena_flag("goalie_ping_advantage_public").unwrap_or(d.goalie_advantage),
             goalie_window_ms: f(r, "goalie_ping_window", d.goalie_window_ms, 0.0),
             team_voice: server_arena_flag("team_only_voice_public").unwrap_or(d.team_voice),
+            zone_points: [0, 1, 2].map(|z| r.get(format!("zone_{z}_point_value")).and_then(Value::as_u64).map_or(d.zone_points[z], |p| p.clamp(1, 99) as u32)),
         }
     }
 }
@@ -487,6 +491,15 @@ mod tests {
         assert_eq!(w.pointer("/ability_properties/medigun/enabled"), Some(&Value::Bool(true)));
         // EchoCombat off: stock weapons, untouched block.
         assert_eq!(build(&body, Base::default(), &Map::new()).expect("build"), body);
+    }
+
+    /// The zones' points come from the rules; stock is 2, 3, 3.
+    #[test]
+    fn zone_points_follow_the_rules() {
+        let stock = document(&arena_block(), "mp_arena_rules").expect("rules");
+        assert_eq!(ArenaPublic::from_rules(&stock).zone_points, [2, 3, 3]);
+        let raised: Value = serde_json::from_str(r#"{"zone_2_point_value": 4}"#).expect("json");
+        assert_eq!(ArenaPublic::from_rules(&raised).zone_points, [2, 3, 4]);
     }
 
     #[test]

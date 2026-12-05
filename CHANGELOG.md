@@ -3,6 +3,18 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.4.3 (2026-12-05)
+
+### Changes
+- Goals scored from 55 m or more count as zone 2 and score the zone 2 point
+  value from the game rules (3 by default, so nothing changes unless a host
+  raises it). Shots under 7 m score zone 0, the rest zone 1.
+- The round start line is gone: the game already says "round starting in".
+- Hosts can mute a player's voice for everyone on the server: `mute ID` /
+  `unmute ID` on the server's input, or `--muted ID,ID` (`ERS_MUTED`) at
+  start, with the player's XPID (like OVR_ORG-123). The status file now
+  lists each player's id and whether they are muted.
+
 ## 0.4.2 (2026-12-05)
 
 ### Changes

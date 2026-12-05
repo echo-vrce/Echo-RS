@@ -220,18 +220,6 @@ pub const MATCH_OVER: [Cue; 7] = [
     Name("MP_ANNOUNCER_0060G_MATCH_OVER"), // This one's all over!
 ];
 
-/// A round about to start: said `ROUND_START_LEAD_S` before the doors to
-/// the launchers open. ("Teams have cleared the launchers!", F, stays
-/// native's call 2 s into play.)
-pub const ROUND_START: [Cue; 5] = [
-    Name("MP_ANNOUNCER_0050A_ROUND_START"), // The round has begun...
-    Name("MP_ANNOUNCER_0050B_ROUND_START"), // Here we go...
-    Name("MP_ANNOUNCER_0050C_ROUND_START"), // And we're under way...
-    Name("MP_ANNOUNCER_0050D_ROUND_START"), // Teams are entering the arena.
-    Name("MP_ANNOUNCER_0050E_ROUND_START"), // It's game on...
-];
-pub const ROUND_START_LEAD_S: f32 = 0.5;
-
 /// The result call: blue ahead, orange ahead, or level.
 pub fn result(blue_vs_orange: std::cmp::Ordering) -> u64 {
     match blue_vs_orange {
