@@ -273,6 +273,21 @@ fn len(v: [f32; 3]) -> f32 {
 }
 
 /// Blue attacks +depth (the goal detector: `blue_scored = depth > 0`).
+/// A thrown disc the defending team takes this close in front of its own
+/// goal (from the goal's plane, and from its axis), having come toward that
+/// goal, is a save even when the throw's last samples no longer point into
+/// the goal circle.
+pub const SAVE_ZONE_DEPTH_MM: f32 = 8_000.0;
+pub const SAVE_ZONE_RADIUS_MM: f32 = 4_500.0;
+
+/// Whether `at` is in front of the goal `attacker` shoots at, inside the save zone.
+fn in_save_zone(at: [i32; 3], attacker: u8) -> bool {
+    let s = attack_sign(attacker);
+    let depth = GOAL_DEPTH as f32 - at[2] as f32 * s;
+    let off_axis = (at[0] as f32).hypot(at[1] as f32);
+    (-1_000.0..=SAVE_ZONE_DEPTH_MM).contains(&depth) && off_axis <= SAVE_ZONE_RADIUS_MM
+}
+
 fn attack_sign(team: u8) -> f32 {
     if team == 0 { 1.0 } else { -1.0 }
 }
@@ -469,7 +484,11 @@ impl DiscTracker {
             }
             let on_goal = self.flight.as_ref().is_some_and(|f| f.thrower == owner) && self.heading_into_goal(team);
             if let Some(f) = self.flight.as_mut() {
-                f.on_goal = on_goal;
+                // Once on goal, the shot stays one until it comes off the
+                // arena's walls: the shooter's last samples before a catch
+                // already show the disc turning off the goalie's hand, and
+                // judging only those made most goalie saves interceptions.
+                f.on_goal = if off_a_surface { on_goal } else { f.on_goal || on_goal };
             }
             if on_goal && !self.shot_credited {
                 self.shot_credited = true;
@@ -510,12 +529,20 @@ impl DiscTracker {
                     }
                 }
                 (true, None) => {}
-                (false, Some(f)) if f.on_goal => self.credits.push((to, Stat::Saves)),
-                (false, Some(_)) => {
-                    self.credits.push((to, Stat::Interceptions));
-                    self.loose_pickup(t_us, to, to_team);
+                (false, Some(f)) => {
+                    let toward = (at[2] as f32 - f.start[2] as f32) * attack_sign(from_team) > 0.0;
+                    let zone = !f.hit && toward && in_save_zone(at, from_team);
+                    let save = f.on_goal || zone;
+                    tracing::info!(thrower = from, taker = to, call = if save { "save" } else { "interception" }, on_goal = f.on_goal, save_zone = zone, from_m = ?f.start.map(|v| v / 1000), at_m = ?at.map(|v| v / 1000), "thrown disc taken by the other team");
+                    if save {
+                        self.credits.push((to, Stat::Saves));
+                    } else {
+                        self.credits.push((to, Stat::Interceptions));
+                        self.loose_pickup(t_us, to, to_team);
+                    }
                 }
                 (false, None) => {
+                    tracing::info!(from, taker = to, at_m = ?at.map(|v| v / 1000), "disc taken from the other team with no throw in flight: steal");
                     self.credits.push((to, Stat::Steals));
                     self.loose_pickup(t_us, to, to_team);
                 }
@@ -760,6 +787,45 @@ mod tests {
         let (ts, p) = fly(&mut t, ts, 2, 0, p, [1_500, 0, 0], 10);
         hold(&mut t, ts, 3, 0, p, 10);
         assert_eq!(t.long_passes, vec![3]);
+    }
+
+    /// The shooter's client shows the disc turning off the goalie's hand
+    /// before the goalie's own samples take over: still a save.
+    #[test]
+    fn a_save_whose_last_samples_turn_away_is_still_a_save() {
+        let mut t = DiscTracker::new();
+        let ts = hold(&mut t, 0, 1, 0, [0, 0, 20_000], 10);
+        let (ts, p) = fly(&mut t, ts, 1, 0, [0, 0, 20_000], [0, 0, 400], 10);
+        assert!(t.credits.contains(&(1, Stat::ShotsOnGoal)));
+        let (ts, p) = fly(&mut t, ts, 1, 0, p, [300, 100, -200], 3);
+        hold(&mut t, ts, 5, 1, p, 5);
+        assert!(t.credits.contains(&(5, Stat::Saves)), "{:?}", t.credits);
+        assert!(!t.credits.contains(&(5, Stat::Interceptions)));
+    }
+
+    /// A shot that, on the shooter's client, ends a little off the goal
+    /// circle, taken by the goalie in front of the goal: a save.
+    #[test]
+    fn a_shot_taken_in_front_of_the_goal_is_a_save() {
+        let mut t = DiscTracker::new();
+        let ts = hold(&mut t, 0, 1, 0, [0, 0, 20_000], 10);
+        // Aimed 2.5 m off the goal's axis: never inside the goal circle.
+        let (ts, p) = fly(&mut t, ts, 1, 0, [0, 0, 20_000], [80, 0, 400], 30);
+        assert!(!t.credits.contains(&(1, Stat::ShotsOnGoal)));
+        hold(&mut t, ts, 5, 1, p, 5);
+        assert!(t.credits.contains(&(5, Stat::Saves)), "{:?}", t.credits);
+    }
+
+    /// A throw that never heads at the goal, taken by the other team, is
+    /// an interception.
+    #[test]
+    fn a_pass_picked_off_is_an_interception() {
+        let mut t = DiscTracker::new();
+        let ts = hold(&mut t, 0, 1, 0, [0, 0, 0], 10);
+        let (ts, p) = fly(&mut t, ts, 1, 0, [0, 0, 0], [400, 0, 0], 10);
+        hold(&mut t, ts, 5, 1, p, 5);
+        assert!(t.credits.contains(&(5, Stat::Interceptions)), "{:?}", t.credits);
+        assert!(!t.credits.contains(&(5, Stat::Saves)));
     }
 
     #[test]

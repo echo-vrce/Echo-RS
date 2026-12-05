@@ -3,6 +3,26 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.4.2 (2026-12-05)
+
+### Changes
+- Goalie saves count as saves. A save used to be called an interception
+  (with the interception line and stat) whenever the shot's last moves on
+  the shooter's client no longer pointed into the goal ring, as when the
+  disc turns off the goalie's hand or the shot is headed for the goal's
+  edge. A throw that was on goal at any point, or one thrown toward the goal
+  and taken in front of it (8 m out, 4.5 m from its centre), is now a save.
+- The server logs each catch from the other team with its call (save,
+  interception or steal) and why.
+- The announcer calls passes when they happen: a pass caught by a teammate
+  10 m or more from where it was thrown gets a pass line (at most one every
+  12 s). Goals no longer use the pass lines.
+- Winner and draw calls pick from all of each team's lines; the end of a
+  match says a match-over line ("That's all she wrote...") instead of the
+  round-over one.
+- A round start line ("Here we go...", "It's game on...") plays just before
+  the doors to the launchers open.
+
 ## 0.4.1 (2026-12-04)
 
 ### Changes
