@@ -637,6 +637,8 @@ struct Arena {
     last_call: u64,
     stun_frames: VecDeque<u64>,
     rampage_until: u64,
+    /// No pass call before this tick.
+    pass_quiet_until: u64,
     /// No punch call before this tick (`PUNCH_COOLDOWN_S`).
     punch_until: u64,
     /// Team requests from the terminal: [blue, orange].
@@ -715,6 +717,7 @@ impl Arena {
             last_call: 0,
             stun_frames: VecDeque::new(),
             rampage_until: 0,
+            pass_quiet_until: 0,
             punch_until: 0,
             ready: [false; 2],
             restart_req: [false; 2],
@@ -793,6 +796,18 @@ impl Arena {
         let at = self.tick + (delay_s * frame_hz() as f32).round() as u64;
         self.at(at, Act::Event(call, MOD_ANNOUNCER, FILTER_ALL_ALT));
         true
+    }
+
+    /// A long pass caught: one of the pass lines, unless one was said in the
+    /// last `PASS_COOLDOWN_S` or another call is too close.
+    fn announce_pass(&mut self) {
+        use super::announcer as an;
+        if self.tick < self.pass_quiet_until {
+            return;
+        }
+        if self.minor_call(0.0, an::pick_cue(&[&an::PASS])) {
+            self.pass_quiet_until = self.tick + (an::PASS_COOLDOWN_S * frame_hz() as f32) as u64;
+        }
     }
 
     /// A stun: a punch call, or a rampage call once
@@ -889,6 +904,7 @@ impl Arena {
         self.at(e, Act::Phase(Phase::Launch));
         self.at(e, Act::State(ST_GOAL[6]));
         self.at(e, Act::Flag(VAR_TUNNEL_DOORS, 1));
+        self.announce_round_start(e);
         self.at(e + 1, Act::State(ST_GOAL[7]));
         self.at(e + 1, Act::Flag(VAR_ROUND_BEGUN, 1));
         self.at(e + 2, Act::State(ST_PRE_LAUNCH_ENTER));
@@ -1011,6 +1027,7 @@ impl Arena {
         self.at(r, ev(EV_ROUND_START, MOD_MATCH, FILTER_ALL));
         self.at(r + 1, Act::State(ST_GOAL[4]));
         self.at(r + 1, Act::Flag(VAR_TUNNEL_DOORS, 1));
+        self.announce_round_start(r + 1);
         self.at(r + 2, Act::State(ST_GOAL[5]));
         self.at(r + 2, Act::Flag(VAR_ROUND_BEGUN, 1));
         self.at(r + 3, Act::State(ST_GOAL[6]));
@@ -1253,7 +1270,7 @@ impl Arena {
         self.at(f, Act::State(ST_MATCH_END[0]));
         self.at(f, ev(EV_ROUND_OVER));
         self.at(f, Act::Flag(VAR_LAUNCH_GATES, 0));
-        self.announce_result(f, self.blue.cmp(&self.red));
+        self.announce_result(f, self.blue.cmp(&self.red), false);
         self.at(f + 1, Act::State(ST_MATCH_END[1]));
         self.at(f + 1, Act::Flag(VAR_HOLD, 1));
         self.at(f + 1, Act::Countdown(ROUND_OVER_SECS));
@@ -1286,6 +1303,7 @@ impl Arena {
         self.at(e, Act::Phase(Phase::Launch));
         self.at(e, Act::State(ST_GOAL[6]));
         self.at(e, Act::Flag(VAR_TUNNEL_DOORS, 1));
+        self.announce_round_start(e);
         self.at(e + 1, Act::State(ST_GOAL[7]));
         self.at(e + 1, Act::Flag(VAR_ROUND_BEGUN, 1));
         self.at(e + 2, Act::State(ST_PRE_LAUNCH_ENTER));
@@ -1294,17 +1312,22 @@ impl Arena {
     }
 
     /// Native, after round_over_enter: "That wraps up the round..." at
-    /// 2.5 s, then the winner (or a draw) at 4.5 s.
-    fn announce_result(&mut self, f: u64, blue_vs_orange: std::cmp::Ordering) {
+    /// 2.5 s, then the winner (or a draw) at 4.5 s. The match's end (mercy
+    /// too) has a match-over line in the first's place; the winner's line is
+    /// any of the team's.
+    fn announce_result(&mut self, f: u64, blue_vs_orange: std::cmp::Ordering, match_over: bool) {
+        use super::announcer as an;
         let say = |s| Act::Event(s, MOD_ANNOUNCER, FILTER_ALL_ALT);
-        // Mercy ends too: "That wraps up the round..." (user-confirmed).
-        self.at(f + frame_hz() * 5 / 2, say(EV_ANNOUNCER_ROUND_OVER));
-        let line = match blue_vs_orange {
-            std::cmp::Ordering::Greater => EV_ANNOUNCER_BLUE_WINS,
-            std::cmp::Ordering::Less => crate::sns::symbol("MP_ANNOUNCER_0070A_RED_TEAM_WINS"),
-            std::cmp::Ordering::Equal => crate::sns::symbol("MP_ANNOUNCER_0100A_DRAW"),
-        };
-        self.at(f + frame_hz() * 9 / 2, say(line));
+        let first = if match_over { an::pick_cue(&[&an::MATCH_OVER]) } else { EV_ANNOUNCER_ROUND_OVER };
+        self.at(f + frame_hz() * 5 / 2, say(first));
+        self.at(f + frame_hz() * 9 / 2, say(an::result(blue_vs_orange)));
+    }
+
+    /// A round start line just before the doors to the launchers open at `doors`.
+    fn announce_round_start(&mut self, doors: u64) {
+        use super::announcer as an;
+        let lead = (an::ROUND_START_LEAD_S * frame_hz() as f32) as u64;
+        self.at(doors.saturating_sub(lead).max(self.tick), Act::Event(an::pick_cue(&[&an::ROUND_START]), MOD_ANNOUNCER, FILTER_ALL_ALT));
     }
 
     fn end_match(&mut self, f: u64) {
@@ -1326,7 +1349,7 @@ impl Arena {
         } else {
             self.blue.cmp(&self.red)
         };
-        self.announce_result(f, result);
+        self.announce_result(f, result, true);
         self.at(f, Act::Flag(VAR_END_DOORS, 1));
         self.at(f, Act::Flag(VAR_DISC_SPAWN, 2));
         self.at(f, Act::Flag(VAR_NOT_PLAYING, 1));
@@ -3314,7 +3337,7 @@ impl Session {
                 hat_trick = goals > 0 && goals % 3 == 0;
             }
         }
-        self.arena.next_goal_call = Some(super::announcer::goal_call(g.points, g.goal_type, g.assister.is_some(), hat_trick));
+        self.arena.next_goal_call = Some(super::announcer::goal_call(g.points, g.goal_type, hat_trick));
         let mut rec = [0u8; 28];
         rec[0..2].copy_from_slice(&u16::from(!blue_scored).to_le_bytes());
         rec[2..4].copy_from_slice(&(g.points as u16).to_le_bytes());
@@ -3397,6 +3420,9 @@ impl Session {
             }
         }
         let pickups = std::mem::take(&mut self.arena.tracker.pickups);
+        if !std::mem::take(&mut self.arena.tracker.long_passes).is_empty() {
+            self.arena.announce_pass();
+        }
         for (slot, stat) in std::mem::take(&mut self.arena.tracker.credits) {
             if let Some(p) = self.peers.values_mut().find(|p| p.slot == Some(usize::from(slot))) {
                 p.stats.add(stat, 1);
@@ -7147,6 +7173,26 @@ mod arena_end_tests {
         assert!(said(&a).is_empty() && now(&a).is_empty());
     }
 
+    /// A long pass gets a pass line, then none for `PASS_COOLDOWN_S`.
+    #[test]
+    fn pass_calls_are_spaced_out() {
+        use super::super::announcer as an;
+        let pass: Vec<u64> = an::PASS.iter().map(|c| c.symbol()).collect();
+        let calls = |a: &Arena| a.schedule.iter().filter(|(_, x)| matches!(x, Act::Event(s, m, _) if *m == MOD_ANNOUNCER && pass.contains(s))).count();
+        let hz = frame_hz();
+        let mut a = Arena::new(1, false);
+        a.phase = Phase::Playing;
+        a.tick = 100;
+        a.announce_pass();
+        assert_eq!(calls(&a), 1);
+        a.tick += 5 * hz;
+        a.announce_pass();
+        assert_eq!(calls(&a), 1, "too soon after the last pass line");
+        a.tick += 8 * hz;
+        a.announce_pass();
+        assert_eq!(calls(&a), 2);
+    }
+
     /// Public, time up tied: native's sudden death (captures/netrec-pub-ot-20261119).
     #[test]
     fn tied_time_up_goes_to_repeating_sudden_death() {
@@ -7193,7 +7239,7 @@ mod arena_end_tests {
     /// A mercy end of the match sets the mercy flag and opens with the round
     /// wrap-up, like a time-up end.
     #[test]
-    fn mercy_end_announces_round_over() {
+    fn mercy_end_announces_match_over() {
         let said = |a: &Arena| -> Vec<u64> {
             a.schedule.iter().filter_map(|(_, act)| match act { Act::Event(s, m, _) if *m == MOD_ANNOUNCER => Some(*s), _ => None }).collect()
         };
@@ -7203,12 +7249,40 @@ mod arena_end_tests {
         a.end_round(100, true);
         assert_eq!(a.phase, Phase::Over);
         assert_eq!(a.flag(VAR_MERCY_WIN), Some(1));
-        assert!(said(&a).contains(&EV_ANNOUNCER_ROUND_OVER));
+        let over: Vec<u64> = super::super::announcer::MATCH_OVER.iter().map(|c| c.symbol()).collect();
+        assert!(said(&a).iter().any(|s| over.contains(s)), "a mercy win ends the match: a match-over line");
 
         let mut b = Arena::new(1, false);
         b.blue = 5;
         b.red = 3;
         b.end_match(100);
-        assert!(said(&b).contains(&EV_ANNOUNCER_ROUND_OVER));
+        let over: Vec<u64> = super::super::announcer::MATCH_OVER.iter().map(|c| c.symbol()).collect();
+        assert!(said(&b).iter().any(|s| over.contains(s)), "the match's end has a match-over line");
+        assert!(!said(&b).contains(&EV_ANNOUNCER_ROUND_OVER));
+    }
+
+    /// Every start (public, private, next round) says a round start line
+    /// just before the doors to the launchers open.
+    #[test]
+    fn round_start_line_comes_just_before_the_doors_open() {
+        use super::super::announcer as an;
+        let starts: Vec<u64> = an::ROUND_START.iter().map(|c| c.symbol()).collect();
+        let check = |a: &Arena| {
+            let doors = a.schedule.iter().find(|(_, x)| matches!(x, Act::Flag(h, 1) if *h == VAR_TUNNEL_DOORS)).map(|(t, _)| *t).expect("doors open");
+            let line = a.schedule.iter().find(|(_, x)| matches!(x, Act::Event(s, m, _) if *m == MOD_ANNOUNCER && starts.contains(s))).map(|(t, _)| *t).expect("round start line");
+            assert_eq!(doors - line, (an::ROUND_START_LEAD_S * frame_hz() as f32) as u64);
+        };
+        let mut a = Arena::new(1, false);
+        a.tick = 100;
+        a.start_round(100);
+        check(&a);
+        let mut b = Arena::new(1, true);
+        b.tick = 100;
+        b.private_start(100);
+        check(&b);
+        let mut c = Arena::new(1, true);
+        c.tick = 100;
+        c.next_round(100);
+        check(&c);
     }
 }

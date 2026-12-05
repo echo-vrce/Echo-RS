@@ -178,6 +178,69 @@ impl Cue {
 
 use Cue::{Hash, Name};
 
+/// The winner's call after a round or the match (native always sent the
+/// A line; any of them now).
+pub const BLUE_WINS: [Cue; 8] = [
+    Name("MP_ANNOUNCER_0080A_BLUE_TEAM_WINS"), // Blue team wins!
+    Name("MP_ANNOUNCER_0080B_BLUE_TEAM_WINS"), // Blue team is victorious!
+    Name("MP_ANNOUNCER_0080C_BLUE_TEAM_WINS"), // Blue has it this time!
+    Name("MP_ANNOUNCER_0080D_BLUE_TEAM_WINS"), // And blue takes the win!
+    Name("MP_ANNOUNCER_0080E_BLUE_TEAM_WINS"), // Blue is walking away with the W.
+    Name("MP_ANNOUNCER_0080F_BLUE_TEAM_WINS"), // Chalk up a win for blue!
+    Name("MP_ANNOUNCER_0080G_BLUE_TEAM_WINS"), // Blue takes the win!
+    Name("MP_ANNOUNCER_0080H_BLUE_TEAM_WINS"), // Blue comes out on top!
+];
+pub const RED_WINS: [Cue; 8] = [
+    Name("MP_ANNOUNCER_0070A_RED_TEAM_WINS"), // Red team wins!
+    Name("MP_ANNOUNCER_0070B_RED_TEAM_WINS"), // Red team is victorious!
+    Name("MP_ANNOUNCER_0070C_RED_TEAM_WINS"), // Red has it this time!
+    Name("MP_ANNOUNCER_0070D_RED_TEAM_WINS"), // And red takes the win!
+    Name("MP_ANNOUNCER_0070E_RED_TEAM_WINS"), // Red is walking away with the W.
+    Name("MP_ANNOUNCER_0070F_RED_TEAM_WINS"), // Chalk up a win for red!
+    Name("MP_ANNOUNCER_0070G_RED_TEAM_WINS"), // Red takes the win!
+    Name("MP_ANNOUNCER_0070H_RED_TEAM_WINS"), // Red comes out on top!
+];
+pub const DRAW: [Cue; 6] = [
+    Name("MP_ANNOUNCER_0100A_DRAW"),
+    Name("MP_ANNOUNCER_0100B_DRAW"), // Draw game!
+    Name("MP_ANNOUNCER_0100C_DRAW"), // Very even match...
+    Name("MP_ANNOUNCER_0100D_DRAW"), // The scores are tied...
+    Name("MP_ANNOUNCER_0100E_DRAW"), // No winner this time...
+    Name("MP_ANNOUNCER_0100F_DRAW"), // This one ends in a draw...
+];
+
+/// The match's end, where a round's end has "That wraps up the round...".
+pub const MATCH_OVER: [Cue; 7] = [
+    Name("MP_ANNOUNCER_0060A_MATCH_OVER"), // And that's the match!
+    Name("MP_ANNOUNCER_0060B_MATCH_OVER"), // That's all she wrote...
+    Name("MP_ANNOUNCER_0060C_MATCH_OVER"), // And that's game...
+    Name("MP_ANNOUNCER_0060D_MATCH_OVER"), // Game over!
+    Name("MP_ANNOUNCER_0060E_MATCH_OVER"), // And the clock's run out!
+    Name("MP_ANNOUNCER_0060F_MATCH_OVER"), // We're ready to call this one!
+    Name("MP_ANNOUNCER_0060G_MATCH_OVER"), // This one's all over!
+];
+
+/// A round about to start: said `ROUND_START_LEAD_S` before the doors to
+/// the launchers open. ("Teams have cleared the launchers!", F, stays
+/// native's call 2 s into play.)
+pub const ROUND_START: [Cue; 5] = [
+    Name("MP_ANNOUNCER_0050A_ROUND_START"), // The round has begun...
+    Name("MP_ANNOUNCER_0050B_ROUND_START"), // Here we go...
+    Name("MP_ANNOUNCER_0050C_ROUND_START"), // And we're under way...
+    Name("MP_ANNOUNCER_0050D_ROUND_START"), // Teams are entering the arena.
+    Name("MP_ANNOUNCER_0050E_ROUND_START"), // It's game on...
+];
+pub const ROUND_START_LEAD_S: f32 = 0.5;
+
+/// The result call: blue ahead, orange ahead, or level.
+pub fn result(blue_vs_orange: std::cmp::Ordering) -> u64 {
+    match blue_vs_orange {
+        std::cmp::Ordering::Greater => pick_cue(&[&BLUE_WINS]),
+        std::cmp::Ordering::Less => pick_cue(&[&RED_WINS]),
+        std::cmp::Ordering::Equal => pick_cue(&[&DRAW]),
+    }
+}
+
 /// Slam dunk goals. `DUNK_FAVOURITE` takes `DUNK_FAVOURITE_SHARE` of the
 /// calls (the host's pick, 2026-11-20); the rest share what is left.
 pub const DUNK: [Cue; 8] = [
@@ -210,7 +273,9 @@ pub const BOUNCE: [Cue; 9] = [
 pub const TRICK: [Cue; 5] =
     [Name("MPL_ARENA_TRICK_A1"), Name("MPL_ARENA_TRICK_B1"), Name("MPL_ARENA_TRICK_C1"), Name("MPL_ARENA_TRICK_D1"), Name("MPL_ARENA_TRICK_E1")];
 
-/// An assisted goal (`PASS_SHARE` of them; the others keep the points' call).
+/// A pass caught by a teammate at least `PASS_CALL_MIN_M` from its
+/// release, at most one per `PASS_COOLDOWN_S` (a minor call: it gives way to
+/// the others). These lines talk about the pass, so goals no longer use them.
 pub const PASS: [Cue; 8] = [
     Name("MPL_ARENA_PASS_A1"),
     Name("MPL_ARENA_PASS_B1"),
@@ -221,7 +286,8 @@ pub const PASS: [Cue; 8] = [
     Name("MPL_ARENA_PASS_G1"),
     Name("MPL_ARENA_PASS_H1"),
 ];
-pub const PASS_SHARE: f32 = 0.5;
+pub const PASS_CALL_MIN_M: f32 = 10.0;
+pub const PASS_COOLDOWN_S: f32 = 12.0;
 
 /// A shot on goal that neither scores, is saved nor comes off the goal.
 pub const SHOT_ON_GOAL: [Cue; 6] = [
@@ -384,10 +450,9 @@ pub fn dunk() -> u64 {
     if rand::random::<f32>() < DUNK_FAVOURITE_SHARE { DUNK_FAVOURITE.symbol() } else { pick_cue(&[&DUNK]) }
 }
 
-/// The call for a goal: a hat trick first, then a dunk, a bounce shot, an
-/// assisted goal (`PASS_SHARE` of them), else native's call for its points.
-/// Own goals keep native's.
-pub fn goal_call(points: u32, goal_type: u16, assisted: bool, hat_trick: bool) -> u64 {
+/// The call for a goal: a hat trick first, then a dunk, a bounce shot, else
+/// native's call for its points. Own goals keep native's.
+pub fn goal_call(points: u32, goal_type: u16, hat_trick: bool) -> u64 {
     use super::stats::{GOAL_BOUNCE_SHOT, GOAL_LONG_BOUNCE_SHOT, GOAL_SELF, GOAL_SLAM_DUNK};
     if goal_type == GOAL_SELF {
         return pick(goal_table(points));
@@ -398,7 +463,6 @@ pub fn goal_call(points: u32, goal_type: u16, assisted: bool, hat_trick: bool) -
     match goal_type {
         GOAL_SLAM_DUNK => dunk(),
         GOAL_BOUNCE_SHOT | GOAL_LONG_BOUNCE_SHOT => pick_cue(&[&BOUNCE]),
-        _ if assisted && rand::random::<f32>() < PASS_SHARE => pick_cue(&[&PASS]),
         _ => pick(goal_table(points)),
     }
 }
@@ -482,17 +546,45 @@ mod tests {
         use crate::engine::stats::{GOAL_BOUNCE_SHOT, GOAL_SELF, GOAL_SLAM_DUNK};
         let fav = DUNK_FAVOURITE.symbol();
         let n = 4000;
-        let calls: Vec<u64> = (0..n).map(|_| goal_call(2, GOAL_SLAM_DUNK, false, false)).collect();
+        let calls: Vec<u64> = (0..n).map(|_| goal_call(2, GOAL_SLAM_DUNK, false)).collect();
         let share = calls.iter().filter(|&&c| c == fav).count() as f32 / n as f32;
         assert!((0.44..0.56).contains(&share), "{share}");
         for c in DUNK {
             assert!(calls.contains(&c.symbol()), "{c:?}");
         }
-        let trick = goal_call(2, GOAL_SLAM_DUNK, false, true);
+        let trick = goal_call(2, GOAL_SLAM_DUNK, true);
         assert!(TRICK.iter().any(|c| c.symbol() == trick));
-        assert!(GOAL_2.contains(&goal_call(2, GOAL_SELF, true, true)));
-        let bounce = goal_call(3, GOAL_BOUNCE_SHOT, false, false);
+        assert!(GOAL_2.contains(&goal_call(2, GOAL_SELF, true)));
+        let bounce = goal_call(3, GOAL_BOUNCE_SHOT, false);
         assert!(BOUNCE.iter().any(|c| c.symbol() == bounce));
+    }
+
+    /// The tables' names hash to what native sent: its blue win, round
+    /// start and match-over-time calls (captures/native-20261111).
+    #[test]
+    fn result_and_round_lines_match_native() {
+        assert_eq!(BLUE_WINS[0].symbol(), 0xcb64_87d9_f71b_9145);
+        assert_eq!(crate::sns::symbol("MP_ANNOUNCER_0050F_ROUND_START"), 0x4fe2_738a_eb34_b29c);
+        for _ in 0..200 {
+            let b = result(std::cmp::Ordering::Greater);
+            assert!(BLUE_WINS.iter().any(|c| c.symbol() == b));
+            let r = result(std::cmp::Ordering::Less);
+            assert!(RED_WINS.iter().any(|c| c.symbol() == r));
+            let d = result(std::cmp::Ordering::Equal);
+            assert!(DRAW.iter().any(|c| c.symbol() == d));
+        }
+    }
+
+    /// Goals never use the pass lines: they talk about a pass, not a score.
+    #[test]
+    fn goals_never_take_a_pass_line() {
+        use crate::engine::stats::GOAL_SLAM_DUNK;
+        let pass: Vec<u64> = PASS.iter().map(|c| c.symbol()).collect();
+        for _ in 0..2000 {
+            for (pts, ty) in [(2, 0), (3, 0), (2, GOAL_SLAM_DUNK)] {
+                assert!(!pass.contains(&goal_call(pts, ty, false)));
+            }
+        }
     }
 
     #[test]

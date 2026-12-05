@@ -275,7 +275,6 @@ pub const API_SET_RULE: u64 = 0xd69f_b582_0373_ee18;
 /// Announcer lines are the symbol of the dialogue scene's name.
 pub const EV_ANNOUNCER_LAUNCHERS_CLEARED: u64 = 0x4fe2_738a_eb34_b29c; // MP_ANNOUNCER_0050F_ROUND_START
 pub const EV_ANNOUNCER_ROUND_OVER: u64 = 0xfc6c_2c91_b40d_c994; // MP_ANNOUNCER_0120F_ROUND_OVER
-pub const EV_ANNOUNCER_BLUE_WINS: u64 = 0xcb64_87d9_f71b_9145; // MP_ANNOUNCER_0080A_BLUE_TEAM_WINS
 /// `nevt_round_over`: a round of a multi-round private match ended.
 pub const EV_ROUND_OVER: u64 = 0x2734_410e_d952_8b14;
 /// `is_mercy_win` (bool): the round ended on the mercy rule.

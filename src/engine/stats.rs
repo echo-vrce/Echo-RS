@@ -251,6 +251,9 @@ pub struct DiscTracker {
     /// The other team took a disc nobody had held for
     /// `announcer::POSSESSION_LOOSE_S` (slot, team), for the announcer.
     pub pickups: Vec<(u16, u8)>,
+    /// Passes caught at least `announcer::PASS_CALL_MIN_M` from their
+    /// release (catcher slots), for the announcer.
+    pub long_passes: Vec<u16>,
     /// When the disc was last in a hand.
     last_held_us: u64,
 }
@@ -377,7 +380,7 @@ impl DiscTracker {
             return; // the client repeats an unchanged transform
         }
         if self.owner.map(|(s, _)| s) != Some(owner) {
-            self.change_owner(t_us, owner, team);
+            self.change_owner(t_us, owner, team, p);
         }
         let release = self.hist.back().map(|s| s.p);
         self.hist.push_back(Sample { t_us, client_us, p });
@@ -488,7 +491,7 @@ impl DiscTracker {
         }
     }
 
-    fn change_owner(&mut self, t_us: u64, to: u16, to_team: u8) {
+    fn change_owner(&mut self, t_us: u64, to: u16, to_team: u8, at: [i32; 3]) {
         let flight = self.flight.take();
         self.bumped = None;
         if let Some((from, from_team)) = self.owner {
@@ -498,9 +501,13 @@ impl DiscTracker {
                 self.bumped = Some((from, from_team, f.start));
             }
             match (from_team == to_team, flight) {
-                (true, Some(_)) => {
+                (true, Some(f)) => {
                     self.credits.push((from, Stat::Passes));
                     self.credits.push((to, Stat::Catches));
+                    let d = (0..3).map(|i| (at[i] as f32 - f.start[i] as f32).powi(2)).sum::<f32>().sqrt();
+                    if !f.hit && d >= super::announcer::PASS_CALL_MIN_M * 1000.0 {
+                        self.long_passes.push(to);
+                    }
                 }
                 (true, None) => {}
                 (false, Some(f)) if f.on_goal => self.credits.push((to, Stat::Saves)),
@@ -740,6 +747,19 @@ mod tests {
         assert!(t.credits.contains(&(1, Stat::Passes)));
         assert!(t.credits.contains(&(2, Stat::Catches)));
         assert!(t.credits.contains(&(1, Stat::Assists)));
+    }
+
+    /// Only a pass that travels `PASS_CALL_MIN_M` is one for the announcer.
+    #[test]
+    fn long_passes_are_marked_for_the_announcer() {
+        let mut t = DiscTracker::new();
+        let ts = hold(&mut t, 0, 1, 0, [0, 0, 10_000], 10);
+        let (ts, p) = fly(&mut t, ts, 1, 0, [0, 0, 10_000], [0, 100, 0], 10);
+        let ts = hold(&mut t, ts, 2, 0, p, 10);
+        assert!(t.long_passes.is_empty(), "a 1 m pass is no call");
+        let (ts, p) = fly(&mut t, ts, 2, 0, p, [1_500, 0, 0], 10);
+        hold(&mut t, ts, 3, 0, p, 10);
+        assert_eq!(t.long_passes, vec![3]);
     }
 
     #[test]
