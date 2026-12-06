@@ -1405,6 +1405,36 @@ pub struct SessionInfo {
     pub level: u64,
 }
 
+impl SessionInfo {
+    /// The level whose captured data and rules the session runs on: the
+    /// level itself when this server knows it, else its game type's usual
+    /// map. Clients still load [`Self::level`], so the server hosts any level
+    /// a backend asks for, as it does the stock maps.
+    pub fn data(&self) -> u64 {
+        data_level(self.mode, self.level)
+    }
+}
+
+/// See [`SessionInfo::data`].
+pub fn data_level(mode: u64, level: u64) -> u64 {
+    let c = captured();
+    let known = level == LEVEL_SOCIAL
+        || level == LEVEL_ARENA
+        || super::combat::LEVELS.contains(&level)
+        || c.ids.iter().any(|(l, _)| *l == level)
+        || c.baselines.iter().any(|(l, _)| *l == level);
+    let is = |names: &[&str]| names.iter().any(|n| crate::sns::symbol(n) == mode);
+    if known {
+        level
+    } else if is(&["echo_combat", "echo_combat_private", "echo_combat_tournament"]) {
+        super::combat::LEVELS[0]
+    } else if is(&["echo_arena", "echo_arena_private", "echo_arena_tournament", "echo_arena_public_ai", "echo_arena_practice", "mpl_tutorial_arena"]) {
+        LEVEL_ARENA
+    } else {
+        LEVEL_SOCIAL
+    }
+}
+
 pub struct Session {
     pub info: SessionInfo,
     social: bool,
@@ -1772,15 +1802,19 @@ fn top_awards_msg(picks: &[AwardPick]) -> Vec<u8> {
 
 impl Session {
     pub fn new(info: SessionInfo, min_per_team: usize) -> Self {
-        let social = SOCIAL_MODES.contains(&info.mode) || info.level == LEVEL_SOCIAL;
-        let arena_level = info.level == LEVEL_ARENA;
+        let data = info.data();
+        if data != info.level {
+            info!(level = %super::filter::level_name(info.level), runs_as = %super::filter::level_name(data), "a level this server has no data for: hosted with its game type's usual map's");
+        }
+        let social = SOCIAL_MODES.contains(&info.mode) || data == LEVEL_SOCIAL;
+        let arena_level = data == LEVEL_ARENA;
         let private = arena_level && info.mode == MODE_ARENA_PRIVATE;
-        let handles = ids_response(info.level, info.level, info.mode).and_then(Handles::from_ids).unwrap_or(Handles::PUBLIC_ARENA);
+        let handles = ids_response(data, data, info.mode).and_then(Handles::from_ids).unwrap_or(Handles::PUBLIC_ARENA);
         let mut arena = Arena::new(min_per_team, private);
-        if private && let Some(c) = baseline(info.level, info.mode).and_then(|b| var_raw(&b[0], VAR_COUNTDOWN)) {
+        if private && let Some(c) = baseline(data, info.mode).and_then(|b| var_raw(&b[0], VAR_COUNTDOWN)) {
             arena.countdown = f32::from_bits(c as u32);
         }
-        let mut combat = combat_for(info.level);
+        let mut combat = combat_for(data);
         if info.mode == MODE_COMBAT_PRIVATE
             && let Some(c) = combat.as_mut()
         {
@@ -1788,7 +1822,7 @@ impl Session {
         }
         let mut gear = super::gear::Gear::new();
         if combat.is_some() {
-            gear.set_match(info.level);
+            gear.set_match(data);
         }
         Self {
             info,
@@ -1908,7 +1942,7 @@ impl Session {
         players.sort_by_key(|p| p["slot"].as_u64());
         let score = if let Some(c) = &self.combat {
             c.status()
-        } else if !self.social && self.info.level == LEVEL_ARENA {
+        } else if !self.social && self.arena_level {
             let a = &self.arena;
             serde_json::json!({ "blue": a.blue, "orange": a.red, "clock_s": a.clock.max(0.0).round(), "phase": format!("{:?}", a.phase) })
         } else {
@@ -2009,7 +2043,8 @@ impl Session {
         if !self.stock_balance.remove(&addr) {
             return;
         }
-        if let Some((_, body)) = captured().balance.iter().find(|(l, _)| *l == self.info.level) {
+        let data = self.info.data();
+        if let Some((_, body)) = captured().balance.iter().find(|(l, _)| *l == data) {
             info!(%addr, "EchoCombat seen: its gear tables");
             self.reliable_to(addr, BALANCE_UPDATE, body);
         }
@@ -2021,7 +2056,8 @@ impl Session {
         self.balance_wait.remove(&to);
         let stock = super::balance::echocombat_base() && !self.ec_clients.contains(&to);
         let blocks = if stock { &captured().balance_stock } else { &captured().balance };
-        match blocks.iter().find(|(l, _)| *l == self.info.level) {
+        let data = self.info.data();
+        match blocks.iter().find(|(l, _)| *l == data) {
             Some((_, body)) => {
                 let body = body.clone();
                 self.reliable_to(to, BALANCE_UPDATE, &body);
@@ -2171,7 +2207,10 @@ impl Session {
             _ if stage != Stage::Joined => {}
             IDS_REQUEST => {
                 let level = d.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]))).unwrap_or(0);
-                match ids_response(level, self.info.level, self.info.mode) {
+                // The session's own level answers with the data it runs on.
+                let data = self.info.data();
+                let level = if level == self.info.level { data } else { level };
+                match ids_response(level, data, self.info.mode) {
                     Some(body) => self.reliable_to(from, IDS_RESPONSE, body),
                     None => debug!(%from, level = format_args!("{level:#018x}"), "no ids response for level"),
                 }
@@ -2186,7 +2225,7 @@ impl Session {
                 }
             }
             REPLICATED_READY => {
-                if baseline(self.info.level, self.info.mode).is_none() {
+                if baseline(self.info.data(), self.info.mode).is_none() {
                     warn!(level = format_args!("{:#018x}", self.info.level), "no replicated baseline for this level; client will wait");
                 } else if let Some(p) = self.peers.get_mut(&from) {
                     p.rep_ready = true;
@@ -3836,9 +3875,10 @@ impl Session {
     fn reload_on(&mut self, level: u64) {
         info!(level = %super::filter::level_name(level), "map switch: session restarting on the new map");
         self.info.level = level;
-        self.handles = ids_response(level, level, self.info.mode).and_then(Handles::from_ids).unwrap_or(Handles::PUBLIC_ARENA);
+        let data = self.info.data();
+        self.handles = ids_response(data, data, self.info.mode).and_then(Handles::from_ids).unwrap_or(Handles::PUBLIC_ARENA);
         // EchoCombat's rules come back from VeilNet on the next tick.
-        self.combat = combat_for(level);
+        self.combat = combat_for(data);
         if let Some(c) = self.combat.as_mut() {
             c.set_private();
         }
@@ -3848,7 +3888,7 @@ impl Session {
         self.cap_owner = None;
         self.recent_hits.clear();
         self.gear = super::gear::Gear::new();
-        self.gear.set_match(level);
+        self.gear.set_match(data);
         self.departed.clear();
         self.touch.clear();
         self.touch_seq.clear();
@@ -4690,7 +4730,7 @@ impl Session {
             let (x, y, depth) = match self.arena.frozen.or(self.arena.parked) {
                 Some(p) => p,
                 None => {
-                    let base = baseline(self.info.level, self.info.mode).and_then(|b| var_raw(&b[0], VAR_DISC_SPAWN)).unwrap_or(2);
+                    let base = baseline(self.info.data(), self.info.mode).and_then(|b| var_raw(&b[0], VAR_DISC_SPAWN)).unwrap_or(2);
                     disc_spawn_pos(self.arena.flag(VAR_DISC_SPAWN).unwrap_or(base as u8))
                 }
             };
@@ -5269,7 +5309,7 @@ impl Session {
     // ── Replicated variables ───────────────────────────────────────────────
 
     fn replicate(&mut self) {
-        let Some(base) = baseline(self.info.level, self.info.mode) else { return };
+        let Some(base) = baseline(self.info.data(), self.info.mode) else { return };
         let frame = self.wire_frame;
         let server_frame = self.frame;
         let arena = self.arena_level;

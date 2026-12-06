@@ -148,9 +148,11 @@ fn session_info(c: &pb::LobbySessionCreateMessage) -> SessionInfo {
     let level = num("level").filter(|l| *l != 0 && *l != u64::MAX);
     let level = match level {
         // A combat session needs a combat map: EchoRelay's public combat queue
-        // sends none, which used to land players in the social lobby as combat
-        // players. Pick one of the maps this server hosts.
-        _ if combat && !level.is_some_and(|l| combat::LEVELS.contains(&l)) => combat_map(mode),
+        // sends none (or the social lobby's), which used to land players in the
+        // social lobby as combat players. Pick one of the maps this server
+        // hosts. Any other level is kept, a custom one included: the session
+        // runs it on its game type's usual map's data (SessionInfo::data).
+        _ if combat && level.is_none_or(|l| l == msg::LEVEL_SOCIAL) => combat_map(mode),
         Some(l) => l,
         None if arena_modes.iter().any(|m| crate::sns::symbol(m) == mode) => msg::LEVEL_ARENA,
         None => msg::LEVEL_SOCIAL,
@@ -695,6 +697,26 @@ mod tests {
         assert!(at < s.last_activity + Duration::from_secs(91));
     }
 
+    /// A level this server has no data for is hosted on its game type's
+    /// usual map's data; clients still load the level asked for.
+    #[test]
+    fn custom_levels_run_on_their_game_types_map() {
+        let arena = crate::sns::symbol("echo_arena_private") as i64;
+        let mini = crate::sns::symbol("mpl_arena_mini_test");
+        let i = info(&format!(r#"{{"gametype":{arena},"level":{}}}"#, mini as i64));
+        assert_eq!(i.level, mini);
+        assert_eq!(i.data(), msg::LEVEL_ARENA);
+        let combat = crate::sns::symbol("echo_combat") as i64;
+        assert_eq!(info(&format!(r#"{{"gametype":{combat},"level":{}}}"#, mini as i64)).data(), combat::LEVELS[0]);
+        let social = crate::sns::symbol("social_2.0") as i64;
+        assert_eq!(info(&format!(r#"{{"gametype":{social},"level":{}}}"#, mini as i64)).data(), msg::LEVEL_SOCIAL);
+        // Known maps run on their own data.
+        assert_eq!(info(&format!(r#"{{"gametype":{combat},"level":{}}}"#, combat::LEVEL_GAUSS as i64)).data(), combat::LEVEL_GAUSS);
+        // An arena session on a custom map gets the arena's rules.
+        let s = Session::new(i, 1);
+        assert!(s.status()["score"]["phase"].is_string(), "{}", s.status());
+    }
+
     #[test]
     fn combat_sessions_get_a_combat_map() {
         let combat = crate::sns::symbol("echo_combat") as i64;
@@ -702,9 +724,12 @@ mod tests {
         for s in [format!(r#"{{"gametype":{combat}}}"#), format!(r#"{{"gametype":{combat},"level":{}}}"#, msg::LEVEL_SOCIAL as i64)] {
             assert!(combat::LEVELS.contains(&info(&s).level), "{s}");
         }
-        // A combat map asked for is kept.
+        // A combat map asked for is kept, and so is any other level.
         let s = format!(r#"{{"gametype":{combat},"level":{}}}"#, combat::LEVEL_FISSION as i64);
         assert_eq!(info(&s).level, combat::LEVEL_FISSION);
+        let custom = crate::sns::symbol("mpl_combat_test_map");
+        let s = format!(r#"{{"gametype":{combat},"level":{}}}"#, custom as i64);
+        assert_eq!(info(&s).level, custom);
         // Social and arena unchanged.
         assert_eq!(info("{}").level, msg::LEVEL_SOCIAL);
         let arena = crate::sns::symbol("echo_arena") as i64;

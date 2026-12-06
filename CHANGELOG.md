@@ -3,6 +3,16 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.4.4 (2026-12-06)
+
+### Changes
+- Game servers host any level the backend asks for, custom ones included
+  (like mpl_arena_mini_test). Clients load the level asked for; the server
+  runs it on its game type's usual map's data and rules (arena modes on
+  mpl_arena_a's, combat modes on Dyson's, social modes on the lobby's).
+- A combat match asked for on a non-combat map keeps that map: only a combat
+  match with no map, or the lobby's, still gets a combat map picked for it.
+
 ## 0.4.3 (2026-12-05)
 
 ### Changes
