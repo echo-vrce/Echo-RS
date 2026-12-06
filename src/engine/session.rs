@@ -45,6 +45,23 @@ pub fn set_server_mute(id: &str, muted: bool) -> Option<bool> {
     Some(if muted { set.insert([x.platform, x.account]) } else { set.remove(&[x.platform, x.account]) })
 }
 
+/// Players everyone hears, team-only voice or not, by platform id.
+static HEARD_IDS: std::sync::RwLock<Option<HashSet<[u64; 2]>>> = std::sync::RwLock::new(None);
+
+/// Adds or removes a player everyone hears, team-only voice or not
+/// (`OVR_ORG-123`). `None`: not an id; else whether it changed anything.
+pub fn set_heard_by_all(id: &str, on: bool) -> Option<bool> {
+    let x = crate::sns::XpId::parse(id.trim())?;
+    let mut g = HEARD_IDS.write().expect("heard ids");
+    let set = g.get_or_insert_with(HashSet::new);
+    Some(if on { set.insert([x.platform, x.account]) } else { set.remove(&[x.platform, x.account]) })
+}
+
+fn heard_by_all(xpid: Option<[u64; 2]>) -> bool {
+    let Some(x) = xpid else { return false };
+    HEARD_IDS.read().expect("heard ids").as_ref().is_some_and(|s| s.contains(&x))
+}
+
 fn server_muted(xpid: Option<[u64; 2]>) -> bool {
     let Some(x) = xpid else { return false };
     MUTED_IDS.read().expect("muted ids").as_ref().is_some_and(|s| s.contains(&x))
@@ -631,6 +648,8 @@ struct Arena {
     private: bool,
     /// Rules clock: the schedule runs on it; it stops while paused.
     tick: u64,
+    /// When play last began (the launch ended).
+    play_began: Option<Instant>,
     /// Stream-0 / stream-1 vars changed from the baseline.
     vars: Vec<(u64, Val)>,
     vars1: Vec<(u64, Val)>,
@@ -719,6 +738,7 @@ impl Arena {
             round_clock: clock,
             private,
             tick: 0,
+            play_began: None,
             vars: Vec::new(),
             vars1: Vec::new(),
             s1_until: 0,
@@ -856,6 +876,11 @@ impl Arena {
 
     /// Players may take the disc: in play, and in a private match before
     /// Start (the disc is free to play with until the match starts).
+    /// Where the server holds the disc while it publishes it.
+    fn server_disc_pos(&self) -> (i32, i32, i32) {
+        self.frozen.or(self.parked).unwrap_or_else(|| disc_spawn_pos(self.flag(VAR_DISC_SPAWN).unwrap_or(2)))
+    }
+
     fn disc_free(&self) -> bool {
         self.phase == Phase::Playing || (self.private && self.phase == Phase::Waiting) || self.disc_loose
     }
@@ -2499,7 +2524,11 @@ impl Session {
         if !self.team_only_voice() {
             return None;
         }
-        self.peers.get(&from).map(|p| p.team)
+        let p = self.peers.get(&from)?;
+        if heard_by_all(p.xpid) {
+            return None;
+        }
+        Some(p.team)
     }
 
     fn on_ping_response(&mut self, from: SocketAddr, d: &[u8]) {
@@ -3303,6 +3332,14 @@ impl Session {
         // The touch table follows, or the others' grabs from this player
         // (whom they now see as the owner) would all be declined.
         if self.arena.disc_free() && handle != self.arena.granted && (self.arena.server_disc || handle != self.arena.disc_owner) {
+            // Just after the launch, a disc far from the server's spawn is a
+            // game's own stale copy (a private match's first start: one kept
+            // its waiting-room disc, 10 m off, and everyone snapped to it).
+            // The server's disc stays; that game snaps to it.
+            if self.arena.server_disc && stale_copy(self.arena.play_began, (x, y, depth), self.arena.server_disc_pos()) {
+                debug!(slot = owner, x, y, depth, "a disc far from the spawn just after the launch: kept the server's");
+                return;
+            }
             self.arena.disc_resets = (client_count + 1) % DISC_COUNTS;
             self.arena.granted = handle;
             self.arena.disc_heard = Instant::now();
@@ -4501,6 +4538,17 @@ impl Session {
                 Act::Phase(ph) => {
                     info!(phase = ?ph, "arena phase");
                     self.arena.phase = ph;
+                    if ph == Phase::Playing {
+                        self.arena.play_began = Some(Instant::now());
+                    }
+                    // Each launch spawns players at their team slots: every
+                    // game gets the same roster again first (a private
+                    // restart reloads the match, and games that lost it
+                    // spawned a whole team on one spot, with scoreboards
+                    // that differed from player to player).
+                    if ph == Phase::Launch {
+                        self.roster_dirty = true;
+                    }
                 }
                 Act::Live => {
                     self.arena.disc_live = true;
@@ -5962,6 +6010,14 @@ impl Session {
         fresh.server_disc = true;
         let rules = a.rules.clone();
         *a = fresh;
+        // The old match may have ended under a cease fire (round or match
+        // over). Clients keep a var against an older version of it, so the
+        // full set (the baseline's) never lifts it: they could not stun until
+        // the next goal's relaunch. Lift it with a tracked value.
+        self.arena.set_flag(VAR_HOLD, 0);
+        // The restart reloads the match in every game: the roster (teams,
+        // team slots) again.
+        self.roster_dirty = true;
         for p in self.peers.values_mut() {
             p.rep_sent = false;
             p.stats = Stats::default();
@@ -6029,16 +6085,24 @@ impl Session {
     /// slot: left past them, a player was missing from the scoreboard for
     /// the rest of the match even after the team shrank.
     fn compact_team_slots(&mut self) {
+        // Every team's players on team slots 0, 1, 2... in their current
+        // order: no two share a spawn point or a scoreboard row, and no gap
+        // is left by a player who left.
         for team in [TEAM_BLUE, TEAM_ORANGE] {
-            let mut over: Vec<(u16, SocketAddr)> =
-                self.peers.iter().filter(|(_, p)| p.stage == Stage::Joined && p.team == team && p.team_slot >= TEAM_SPAWNS).map(|(a, p)| (p.team_slot, *a)).collect();
-            over.sort();
-            for (old, a) in over {
-                let used: Vec<u16> = self.peers.values().filter(|q| q.stage == Stage::Joined && q.team == team).map(|q| q.team_slot).collect();
-                let Some(free) = (0..TEAM_SPAWNS).find(|s| !used.contains(s)) else { break };
-                if let Some(p) = self.peers.get_mut(&a) {
-                    info!(addr = %a, team, from = old, to = free, "team slot freed: player moved up into the scoreboard");
-                    p.team_slot = free;
+            let mut on: Vec<(u16, usize, SocketAddr)> = self
+                .peers
+                .iter()
+                .filter(|(_, p)| p.stage == Stage::Joined && p.team == team)
+                .map(|(a, p)| (p.team_slot, p.slot.unwrap_or(usize::MAX), *a))
+                .collect();
+            on.sort();
+            for (want, (old, _, a)) in on.into_iter().enumerate() {
+                let want = want as u16;
+                if old != want
+                    && let Some(p) = self.peers.get_mut(&a)
+                {
+                    debug!(addr = %a, team, from = old, to = want, "team slot renumbered");
+                    p.team_slot = want;
                 }
             }
         }
@@ -6090,6 +6154,17 @@ impl Session {
 }
 
 const RESUME_SECS: f32 = 14.5;
+
+/// How long after the launch a disc away from the spawn is taken for a
+/// game's stale copy, and how far away (mm).
+const STALE_COPY_WINDOW: Duration = Duration::from_millis(1500);
+const STALE_COPY_MM: i64 = 3_000;
+
+fn stale_copy(play_began: Option<Instant>, at: (i32, i32, i32), spawn: (i32, i32, i32)) -> bool {
+    let d = |a: i32, b: i32| i64::from(a) - i64::from(b);
+    let far = d(at.0, spawn.0).pow(2) + d(at.1, spawn.1).pow(2) + d(at.2, spawn.2).pow(2) > STALE_COPY_MM.pow(2);
+    far && play_began.is_some_and(|t| t.elapsed() < STALE_COPY_WINDOW)
+}
 
 /// Where the server holds the disc for a `VAR_DISC_SPAWN` value. Native: 2 at
 /// the centre, 1 (after blue scored) at (0, 4536, 27500) on orange's side;
@@ -6498,10 +6573,88 @@ mod server_mute_tests {
         s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
         assert_eq!((heard(&s, b), heard(&s, c)), (3, 1), "match over: everyone");
 
+        // A player on the heard-by-all list reaches the other team too.
         s.arena.phase = Phase::Playing;
+        s.peers.get_mut(&a).unwrap().xpid = Some([4, 30583]);
+        set_heard_by_all("OVR_ORG-30583", true);
+        s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
+        assert_eq!((heard(&s, b), heard(&s, c)), (4, 2), "heard by all");
+        set_heard_by_all("OVR_ORG-30583", false);
+        s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
+        assert_eq!((heard(&s, b), heard(&s, c)), (5, 2), "back to team-only");
+
         s.arena.rules.set(rules::ROW_TEAM_VOICE, 0);
         s.on_mailbox(c, VOIP, 0, &[1, 2, 3]);
-        assert_eq!((heard(&s, a), heard(&s, b)), (1, 4), "rule off: everyone");
+        assert_eq!((heard(&s, a), heard(&s, b)), (1, 6), "rule off: everyone");
+    }
+
+    /// However team slots got there, each team's players end on 0, 1, 2...
+    /// with no two on one spawn point.
+    #[test]
+    fn team_slots_are_unique_and_in_order() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: MODE_ARENA_PRIVATE, level: LEVEL_ARENA };
+        let mut s = Session::new(info, 1);
+        for (n, team, ts) in [(1u16, TEAM_ORANGE, 0u16), (2, TEAM_ORANGE, 0), (3, TEAM_ORANGE, 4), (4, TEAM_BLUE, 2), (5, TEAM_BLUE, 2)] {
+            let mut p = joined_peer(Uuid::from_u128(n.into()));
+            p.team = team;
+            p.team_slot = ts;
+            p.slot = Some(n.into());
+            s.peers.insert(format!("10.0.0.{n}:1").parse().unwrap(), p);
+        }
+        s.compact_team_slots();
+        for team in [TEAM_BLUE, TEAM_ORANGE] {
+            let mut ts: Vec<u16> = s.peers.values().filter(|p| p.team == team).map(|p| p.team_slot).collect();
+            ts.sort();
+            assert_eq!(ts, (0..ts.len() as u16).collect::<Vec<_>>(), "team {team}");
+        }
+    }
+
+    /// A restart after a round ended under the cease fire lifts it, so
+    /// players can stun again from the first round (it used to last until
+    /// the next goal's relaunch).
+    #[test]
+    fn a_restart_lifts_the_cease_fire() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: MODE_ARENA_PRIVATE, level: LEVEL_ARENA };
+        let mut s = Session::new(info, 1);
+        let a: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        s.peers.insert(a, joined_peer(Uuid::from_u128(1)));
+        s.arena.set_flag(VAR_HOLD, 1);
+        assert!(s.cease_fire_for(a));
+        s.roster_dirty = false;
+        s.private_reset(true);
+        assert_eq!(s.arena.flag(VAR_HOLD), Some(0));
+        assert!(s.roster_dirty, "the roster goes out again after a restart");
+        assert!(!s.cease_fire_for(a));
+    }
+
+    /// Just after the launch a disc far from the spawn is a stale copy; near
+    /// it, or later, a player's disc counts.
+    #[test]
+    fn a_stale_disc_copy_just_after_the_launch_is_ignored() {
+        let now = Some(Instant::now());
+        assert!(stale_copy(now, (0, 0, 10_000), (0, 0, 0)));
+        assert!(!stale_copy(now, (500, 300, 800), (0, 0, 0)));
+        assert!(!stale_copy(Some(Instant::now() - Duration::from_secs(3)), (0, 0, 10_000), (0, 0, 0)));
+        assert!(!stale_copy(None, (0, 0, 10_000), (0, 0, 0)));
+    }
+
+    /// Private matches start with team-only voice on, and the screen's
+    /// TEAM ONLY VOICE switch (row 4.2) turns it off at once, before the
+    /// match has started.
+    #[test]
+    fn private_team_voice_starts_on_and_switches_off_live() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: MODE_ARENA_PRIVATE, level: LEVEL_ARENA };
+        let mut s = Session::new(info, 1);
+        assert!(s.arena.private && s.arena.phase == Phase::Waiting);
+        assert!(s.team_only_voice());
+        let a: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        s.peers.insert(a, joined_peer(Uuid::from_u128(1)));
+        let mut press = vec![0u8; 24];
+        press[4] = 1;
+        press[16..20].copy_from_slice(&4u32.to_le_bytes());
+        press[20..24].copy_from_slice(&2u32.to_le_bytes());
+        s.on_rules_press(a, &press, true);
+        assert!(!s.team_only_voice(), "switched off before the start");
     }
 
     /// Public matches leave voice open unless the host turned
@@ -6660,7 +6813,7 @@ mod server_mute_tests {
         }
         s.compact_team_slots();
         let slot = |i: u8| s.peers[&format!("10.0.0.{i}:1").parse::<SocketAddr>().unwrap()].team_slot;
-        assert_eq!((slot(1), slot(2), slot(3), slot(4)), (0, 2, 1, 3));
+        assert_eq!((slot(1), slot(2), slot(3), slot(4)), (0, 1, 2, 3));
     }
 
     /// Players past a team's five spawn points share them (the game has

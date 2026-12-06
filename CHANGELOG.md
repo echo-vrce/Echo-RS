@@ -3,6 +3,31 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.4.5 (2026-12-06)
+
+### Fixes
+- Private match rules: TEAM ONLY VOICE and GOAL STOPS TIME were swapped.
+  The server read team-only voice from the GOAL STOPS TIME switch and the
+  clock stop from the TEAM ONLY VOICE switch, so turning team-only voice off
+  did nothing until a restart, and the clock kept stopping after goals with
+  GOAL STOPS TIME off. Team-only voice (row 4.2) starts on and switches off
+  at once, before the match starts too; GOAL STOPS TIME (row 5.1) starts off.
+- After a private match restart nobody could stun until the next goal: the
+  cease fire left on by the round's end stayed on in every game. A restart
+  now lifts it.
+- No two players on a team share a spawn point: each team's team slots are
+  renumbered 0, 1, 2... whenever the roster goes out, and the roster goes
+  out again after a restart and before every launch (a whole team had
+  spawned on one spot, with scoreboards that differed from player to
+  player).
+- Just after the launch, a disc reported far from the spawn is taken for a
+  game's stale copy and ignored, so everyone keeps the server's disc (at a
+  private match's first start a waiting-room disc 10 m off had won).
+
+### Changes
+- `--heard ID,ID` (`ERS_HEARD`) and `heard ID` / `unheard ID` on stdin: players
+  everyone hears, team-only voice or not.
+
 ## 0.4.4 (2026-12-06)
 
 ### Changes

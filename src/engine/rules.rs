@@ -66,8 +66,10 @@ pub const ROW_RESPAWN_TIME: usize = 6;
 /// `overtime` (row 3.2): 0 off; otherwise a tied round plays on to the
 /// next goal.
 pub const ROW_OVERTIME: usize = 14;
-/// Row 4.2 (bool, default on): the game clock stops after a goal.
-pub const ROW_GOAL_STOPS_TIME: usize = 18;
+/// Row 5.1 "GOAL STOPS TIME" (bool, default off): the game clock stops
+/// after a goal. (It was taken for row 4.2, which players see as TEAM ONLY
+/// VOICE.)
+pub const ROW_GOAL_STOPS_TIME: usize = 21;
 pub const ROW_DISC_SPAWN: usize = 4;
 /// Row 2.1 "ROUNDS PLAYED": 1 stops once a team has a majority (best of),
 /// 0 plays every round.
@@ -78,9 +80,9 @@ pub const ROW_CARRY_POINTS: usize = 11;
 /// (default off): the server only passes them on; the games apply them.
 pub const ROW_STANDARD_CHASSIS: usize = 15;
 pub const ROW_DISC_CURVE: usize = 19;
-/// Row 5.1 "TEAM ONLY VOICE": players hear only their own team until the
-/// match is over (the screen's default is off; private matches start on).
-pub const ROW_TEAM_VOICE: usize = 21;
+/// Row 4.2 "TEAM ONLY VOICE" (default on, as the screen shows it): players
+/// hear only their own team until the match is over.
+pub const ROW_TEAM_VOICE: usize = 18;
 
 /// The names the client's API uses for each row (rows 1.1, 2.3 and 5.1 are
 /// matched to the three remaining names by elimination and panel grouping).
@@ -103,10 +105,10 @@ pub const API_NAMES: [&str; 22] = [
     "STANDARD CHASSIS",
     "MERCY ENABLED",
     "MERCY SCORE DIFF",
-    "GOAL STOPS TIME",
+    "TEAM ONLY VOICE",
     "DISC CURVE",
     "SELF-GOALING",
-    "TEAM ONLY VOICE",
+    "GOAL STOPS TIME",
 ];
 
 /// Body of an API rule set: the rule's row and its new value.
@@ -175,11 +177,10 @@ impl Rules {
     /// host's `mp_arena_rules` private values (`round_time_private` and the
     /// rest; the stock ones are the screen's own defaults). `server` holds
     /// this server's own keys (`balance::SERVER_ARENA_KEYS`), for the rows
-    /// the game has no private setting for. Team-only voice starts on unless
-    /// the host turned it off.
+    /// the game has no private setting for. Team-only voice starts on (the
+    /// screen's default) unless the host turned `team_only_voice_private` off.
     pub fn from_private(r: &serde_json::Value, server: &serde_json::Value) -> Self {
         let mut rules = Self::default();
-        rules.set(ROW_TEAM_VOICE, 1);
         let rr = r.get("round_rules");
         let num = |v: Option<&serde_json::Value>| v.and_then(serde_json::Value::as_f64);
         let round = |k: &str| num(rr.and_then(|x| x.get(k)));
@@ -340,10 +341,11 @@ mod tests {
             "team_room_wait_time_private":59.0,"wait_for_launch_time_private":12.0}}"#,
         )
         .expect("json");
-        let mut on = Rules::default();
-        on.set(ROW_TEAM_VOICE, 1);
+        let on = Rules::default();
         let none = serde_json::Value::Null;
         assert_eq!(Rules::from_private(&stock, &none).v, on.v, "the screen's defaults, team-only voice on");
+        assert!(Rules::from_private(&stock, &none).team_only_voice());
+        assert_eq!(Rules::index(4, 2), Some(ROW_TEAM_VOICE), "the screen's row 4.2 is TEAM ONLY VOICE");
         let stock_celebration = serde_json::json!({"round_rules": {"point_score_celebration_time_private": 3.0}});
         assert_eq!(Rules::from_private(&stock_celebration, &none).v, on.v, "the stock celebration time is the screen's respawn time");
         assert!(!Rules::from_private(&stock, &serde_json::json!({"team_only_voice_private": false})).team_only_voice());

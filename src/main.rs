@@ -163,6 +163,11 @@ struct Args {
     /// comma-separated). `mute ID` / `unmute ID` on stdin change it live.
     #[arg(long, env = "ERS_MUTED", value_delimiter = ',')]
     muted: Vec<String>,
+    /// Players everyone hears even with team-only voice on, by platform id
+    /// (`OVR_ORG-123`, comma-separated). `heard ID` / `unheard ID` on stdin
+    /// change it live.
+    #[arg(long, env = "ERS_HEARD", value_delimiter = ',')]
+    heard: Vec<String>,
 
     /// Game frames per second (replication, the disc, match rules), 10 to
     /// 240. The client's own 120 Hz frame clock is separate and unchanged.
@@ -404,6 +409,12 @@ async fn main() -> Result<()> {
             None => warn!(id = id.trim(), "--muted: not a player id (like OVR_ORG-123)"),
         }
     }
+    for id in args.heard.iter().filter(|s| !s.trim().is_empty()) {
+        match engine::session::set_heard_by_all(id, true) {
+            Some(_) => info!(id = id.trim(), "heard by everyone, team-only voice or not"),
+            None => warn!(id = id.trim(), "--heard: not a player id (like OVR_ORG-123)"),
+        }
+    }
     // The launcher changes a running server by writing lines to its stdin:
     // `frame-hz N`, `servers MAX KEPT` (most at once, kept running),
     // `drain` (for an update: lock running matches, stop the idle servers,
@@ -418,6 +429,14 @@ async fn main() -> Result<()> {
                 let on = cmd == "mute";
                 match engine::session::set_server_mute(id, on) {
                     Some(changed) => tracing::info!(id, muted = on, changed, "server-wide voice mute"),
+                    None => tracing::warn!(id, "{cmd}: not a player id (like OVR_ORG-123)"),
+                }
+                continue;
+            }
+            if let (Some(cmd @ ("heard" | "unheard")), Some(id)) = (line.split_whitespace().next(), line.split_whitespace().nth(1)) {
+                let on = cmd == "heard";
+                match engine::session::set_heard_by_all(id, on) {
+                    Some(changed) => tracing::info!(id, heard_by_all = on, changed, "voice heard by everyone"),
                     None => tracing::warn!(id, "{cmd}: not a player id (like OVR_ORG-123)"),
                 }
                 continue;
