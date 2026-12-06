@@ -2234,8 +2234,13 @@ impl Session {
                 let level = d.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]))).unwrap_or(0);
                 // The session's own level answers with the data it runs on.
                 let data = self.info.data();
+                let asked = level;
                 let level = if level == self.info.level { data } else { level };
                 match ids_response(level, data, self.info.mode) {
+                    // A level hosted on another's data: the response names the
+                    // level the client asked for, or it is dropped and the client
+                    // waits for ids forever.
+                    Some(body) if asked != level => self.reliable_to(from, IDS_RESPONSE, &relabel_level(body, asked)),
                     Some(body) => self.reliable_to(from, IDS_RESPONSE, body),
                     None => debug!(%from, level = format_args!("{level:#018x}"), "no ids response for level"),
                 }
@@ -5358,6 +5363,15 @@ impl Session {
 
     fn replicate(&mut self) {
         let Some(base) = baseline(self.info.data(), self.info.mode) else { return };
+        // A level hosted on another's data: its vars name the level the client
+        // loaded (the captured ones name the data's).
+        let relabelled: Vec<Vec<u8>>;
+        let base: &[Vec<u8>] = if self.info.level == self.info.data() {
+            base
+        } else {
+            relabelled = base.iter().map(|b| relabel_level(b, self.info.level)).collect();
+            &relabelled
+        };
         let frame = self.wire_frame;
         let server_frame = self.frame;
         let arena = self.arena_level;

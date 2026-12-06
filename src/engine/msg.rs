@@ -543,6 +543,16 @@ pub fn ids_response(level: u64, session_level: u64, mode: u64) -> Option<&'stati
     captured().ids.iter().find(|(l, _)| *l == level).map(|(_, b)| b.as_slice())
 }
 
+/// A captured IdsResponse or replicated-vars `body` relabelled for `level`:
+/// both lead with a level hash, and clients drop one for another level.
+pub fn relabel_level(body: &[u8], level: u64) -> Vec<u8> {
+    let mut b = body.to_vec();
+    if b.len() >= 8 {
+        b[..8].copy_from_slice(&level.to_le_bytes());
+    }
+    b
+}
+
 /// Look up a variable's raw value in a replicated-vars payload.
 /// The lobby's `VAR_HOLD` as native sends it: the flag in the low word, `6aea99ee` in the high one (every lobby
 /// capture: native-lobby/native-det/native-20261116/native-match, baseline and each per-player change). The high

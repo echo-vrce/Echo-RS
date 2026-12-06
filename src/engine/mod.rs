@@ -712,6 +712,12 @@ mod tests {
         assert_eq!(info(&format!(r#"{{"gametype":{social},"level":{}}}"#, mini as i64)).data(), msg::LEVEL_SOCIAL);
         // Known maps run on their own data.
         assert_eq!(info(&format!(r#"{{"gametype":{combat},"level":{}}}"#, combat::LEVEL_GAUSS as i64)).data(), combat::LEVEL_GAUSS);
+        // Its ids are the arena's, labelled with the level the client asked for.
+        let arena_ids = msg::ids_response(msg::LEVEL_ARENA, msg::LEVEL_ARENA, 0).expect("arena ids");
+        assert_eq!(arena_ids[..8], msg::LEVEL_ARENA.to_le_bytes());
+        let ids = msg::relabel_level(arena_ids, mini);
+        assert_eq!(ids[..8], mini.to_le_bytes());
+        assert_eq!(ids[8..], arena_ids[8..]);
         // An arena session on a custom map gets the arena's rules.
         let s = Session::new(i, 1);
         assert!(s.status()["score"]["phase"].is_string(), "{}", s.status());

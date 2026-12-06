@@ -3,6 +3,15 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.4.6 (2026-12-06)
+
+### Fixes
+- Levels this server has no data for (e.g. `mpl_arena_mini`, hosted on
+  `mpl_arena_a`'s data since 0.4.4) hung at "waiting for ids": the ids
+  response and the replicated vars named `mpl_arena_a`, and the client
+  dropped them. Both now carry the level the client loaded. The net-id list
+  is still the host map's until the level's own is captured.
+
 ## 0.4.5 (2026-12-06)
 
 ### Fixes
