@@ -4345,8 +4345,10 @@ impl Session {
             .filter(|(_, p)| p.stage == Stage::Joined && matches!(p.team, TEAM_BLUE | TEAM_ORANGE))
             .map(|(a, p)| (self.gear.slot_of(a) as u8, p.team_slot as u8))
             .collect();
+        let raised = self.gear.pillars_raised();
         let Some(c) = self.combat.as_mut() else { return };
         c.set_barriers_down(down);
+        c.set_pillars_raised(raised);
         c.set_payload_holders(holders);
         c.set_team_slots(team_slots);
         let outs = c.step(dt, &players);
@@ -5924,6 +5926,11 @@ impl Session {
             info!(%from, rematch = sym == BTN_REMATCH, n = outs.len(), "private combat match: end button");
             self.combat_outs(outs);
             return;
+        }
+        // A gun venting (an overheat or a manual vent) or taken from its
+        // stand: the server's heat meter follows the client (native).
+        if (self.combat.is_some() || self.social) && matches!(sym, super::gear::VENT_START_A | super::gear::VENT_START_B | super::gear::VENT_END | super::gear::VENT_MANUAL | super::gear::GUN_TAKEN) {
+            self.gear.vent_event(from, sym, Instant::now());
         }
         if self.combat.is_some() {
             // Native relays a client's filter-13 events (the war room, doors,

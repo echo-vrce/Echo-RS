@@ -3,7 +3,32 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
-## 0.4.7 (2026-12-08)
+## Unreleased
+
+### Fixes
+Matched to a native Fission match recording (a server and two clients,
+2026-12-08):
+- The payload explodes at the end of the track again. Snapped onto the end
+  from just short of it, it never counted as reaching the last trackpoint, so
+  the level's end vars and the explosion event were never sent. Native's
+  order is now kept: the payload's end state, the end vars a frame later,
+  then the explosion event.
+- Fission's end-game pillars move when shot. Each pillar has a level var
+  (1.0 down, 0 raised) that native sets with its raise and lower events.
+  Ours sent only the events. The recording maps five of the eight pillars to
+  their vars; the other three (handles 0x101, 0x102, 0x107) were never shot
+  in it.
+- Payload overtime follows native: contested, the overtime meter holds;
+  with no attacker on the payload it drains over the overtime time (4 s);
+  attackers alone fill it again. Before, it refilled while contested.
+- Manual venting works for every gun, PULSAR included. The meter drains at
+  the gun's venting rate from where it is. An overheat now drains from full
+  at the gun's overheat rate instead of clearing almost at once.
+- The payload sends native's claim event whenever attackers get on or off
+  it, or it becomes or stops being contested (Gauss and Fission). Its
+  feedback events now follow its state, as native's do.
+- A blast on a pillar is reported at native's point, in the level's space.
+
 
 ### Fixes
 - Social lobby gear stations: taking a gun now updates that station for

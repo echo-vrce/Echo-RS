@@ -126,6 +126,10 @@ const PILLAR_RESET_AFTER: Duration = Duration::from_millis(34);
 /// How far from a pillar's centre a hit still lands on it (its box is
 /// 3 x 2 x 0.3 m; neighbouring pillars stand 6 m or more apart).
 const PILLAR_REACH: f32 = 2.5;
+/// Where native reports a blast on a pillar (its `ExplosionPlayerDamage`):
+/// always the pillar's own point, its box centre this far down (Fission
+/// 2026-12-08, five dets and METEORs on four pillars: 0.7261 every time).
+const PILLAR_BLAST_DROP: f32 = 0.7261;
 #[cfg(test)]
 const AREA_OBJECT: [u8; 4] = [0x26, 0x45, 0x2b, 0xfc];
 /// Explosion kinds (bytes 8..16 of the explosion messages).
@@ -371,8 +375,26 @@ const HEAT_KEYS: [u64; 10] = [
     0x379d_9636_3206_10b6,
     0xdd8c_94b4_1e3e_f688,
 ];
-/// How long an overheat shows full before the meter drops to 0.
-const HEAT_OVERHEAT_SHOWN: Duration = Duration::from_millis(400);
+/// Venting (native, every lobby and combat recording): the client says when
+/// its gun starts venting, an overheat or a manual vent, with these two
+/// events on the gun's gear station handle (filter 13, relayed to the
+/// others). Native's server then shows the meter full and drains it at the
+/// gun's `heat_overheat_venting_rate` (PULSAR 0.3/s, NOVA 0.4/s, COMET
+/// 0.25/s). `VENT_END` comes when the client's vent is over, or the gun went
+/// back on its stand; the meter is 0 from then. Ours ignored all three and
+/// worked out overheats from shots alone, so a manual vent never happened.
+pub const VENT_START_A: u64 = 0x4f8c_13a4_81ad_2fde;
+pub const VENT_START_B: u64 = 0x8ab4_2b1c_7e91_8494;
+pub const VENT_END: u64 = 0xf942_32f2_684b_593a;
+/// A manual vent (native Fission 2026-12-08, eleven of them, and a combat
+/// match 2026-11-20): the client sends this on its gun's handle (filter 13,
+/// relayed to the others) and from that frame native's server drains the
+/// meter at the gun's `heat_venting_rate` (PULSAR 0.6/s) from wherever it is
+/// down to 0. Ours ignored it: the meter stayed up and the vent never showed.
+pub const VENT_MANUAL: u64 = 0x7a89_1445_f2ac_8220;
+/// The client took a gun from a station (`props::STATION_TAKEN_B`): native
+/// sets its heat to 0 then (2026-11-16, 0.52 and 0.91 to 0).
+pub const GUN_TAKEN: u64 = 0x635d_09de_ff71_64c0;
 
 #[derive(Clone, Copy)]
 struct GunHeat {
@@ -385,12 +407,17 @@ struct GunHeat {
     /// (`heat_overheat_venting_rate`).
     cooling: f32,
     venting: f32,
-    overheated: Option<Instant>,
+    /// Venting (an overheat or the client's vent events): full, draining at
+    /// `venting` until 0; shots add nothing meanwhile.
+    overheated: bool,
+    /// A manual vent: draining at `vent_rate` (`heat_venting_rate`) until 0.
+    vent_rate: f32,
+    manual_vent: bool,
 }
 
 impl Default for GunHeat {
     fn default() -> Self {
-        Self { level: 0.0, last_shot: None, last_tick: Instant::now(), delay: Duration::from_secs(1), cooling: 0.2, venting: 0.4, overheated: None }
+        Self { level: 0.0, last_shot: None, last_tick: Instant::now(), delay: Duration::from_secs(1), cooling: 0.2, venting: 0.4, overheated: false, vent_rate: 0.6, manual_vent: false }
     }
 }
 
@@ -1642,32 +1669,65 @@ impl Gear {
         let h = self.heat.entry(from).or_default();
         h.cooling = wp("heat_cooling_rate", 20.0) / 100.0;
         h.venting = wp("heat_overheat_venting_rate", 40.0) / 100.0;
+        h.vent_rate = wp("heat_venting_rate", 60.0) / 100.0;
         h.delay = Duration::from_secs_f32(wp("heat_cooldown_delay", 1.0).clamp(0.0, 10.0));
         h.last_shot = Some(now);
         h.last_tick = now;
-        if h.overheated.is_none() {
+        if !h.overheated {
             h.level = (h.level + per_shot / 100.0).min(1.0);
             if h.level >= 1.0 {
-                h.overheated = Some(now + HEAT_OVERHEAT_SHOWN);
+                h.overheated = true;
             }
         }
     }
 
-    /// Heat drains after each gun's cooldown delay; an overheat shows full,
-    /// drains at the gun's overheat venting rate for a moment, then 0
-    /// (native: 0.998, 0.947, then 0 within 0.45 s; RIFLE 0.997 down at
-    /// 0.4/s, then 0).
+    /// A client's vent events (see `VENT_START_A`) and gun pickups.
+    pub fn vent_event(&mut self, from: SocketAddr, sym: u64, now: Instant) {
+        match sym {
+            VENT_START_A | VENT_START_B => {
+                let h = self.heat.entry(from).or_default();
+                if !h.overheated {
+                    tracing::debug!(%from, level = h.level, "gun venting");
+                }
+                h.level = 1.0;
+                h.overheated = true;
+                h.last_tick = now;
+            }
+            VENT_MANUAL => {
+                let h = self.heat.entry(from).or_default();
+                if !h.overheated && h.level > 0.0 {
+                    tracing::debug!(%from, level = h.level, rate = h.vent_rate, "gun vented by hand");
+                    h.manual_vent = true;
+                    h.last_tick = now;
+                }
+            }
+            VENT_END | GUN_TAKEN => {
+                if let Some(h) = self.heat.get_mut(&from) {
+                    h.level = 0.0;
+                    h.overheated = false;
+                    h.manual_vent = false;
+                    h.last_tick = now;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Heat drains after each gun's cooldown delay; a vent drains from full
+    /// at the gun's overheat venting rate all the way to 0 (native: 1.0 to 0
+    /// in 2.5 s at 0.4/s, 3.3 s at 0.3/s, 4 s at 0.25/s), unless the client
+    /// ends it first. (Ours dropped to 0 after 0.4 s: the quick drops in the
+    /// 2026-11-16 recording were guns put back.)
     fn cool_guns(&mut self, now: Instant) {
         for h in self.heat.values_mut() {
             let dt = now.saturating_duration_since(h.last_tick).as_secs_f32();
             h.last_tick = now;
-            if let Some(t) = h.overheated {
-                if now >= t {
-                    h.overheated = None;
-                    h.level = 0.0;
-                } else {
-                    h.level = (h.level - h.venting * dt).max(0.0);
-                }
+            if h.overheated {
+                h.level = (h.level - h.venting * dt).max(0.0);
+                h.overheated = h.level > 0.0;
+            } else if h.manual_vent {
+                h.level = (h.level - h.vent_rate * dt).max(0.0);
+                h.manual_vent = h.level > 0.0;
             } else if h.last_shot.is_none_or(|s| now >= s + h.delay) {
                 h.level = (h.level - h.cooling * dt).max(0.0);
             }
@@ -1905,6 +1965,13 @@ impl Gear {
         v
     }
 
+    /// Fission's raised pillars (their net handles).
+    pub fn pillars_raised(&self) -> Vec<u16> {
+        let mut v: Vec<u16> = self.pillars_up.iter().map(|(_, _, b)| b.handle).collect();
+        v.sort_unstable();
+        v
+    }
+
     /// The barriers that are down now (their net handles).
     pub fn barriers_down(&self) -> Vec<u16> {
         let mut v: Vec<u16> = self
@@ -2050,7 +2117,11 @@ impl Gear {
             }
             info!(%from, barrier = b.handle, distance = d, amount, "explosion reached a barrier");
             v.extend(self.hit_barrier(from, Some(b), target, amount, now));
-            v.push(out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&b.space, kind, p, NO_PLAYER, id)));
+            // Native Fission 2026-12-08: the level's space, a climax
+            // pillar's too (its `DealDamage` is in the climax's), at the
+            // pillar's own point.
+            let p = if u64::from_le_bytes(b.space) == super::msg::LEVEL_FISSION_CLIMAX { [b.pos[0], b.pos[1] - PILLAR_BLAST_DROP, b.pos[2]] } else { p };
+            v.push(out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&self.space, kind, p, NO_PLAYER, id)));
         }
         // ENERGY BARRIER walls (native Fission: the wall's DealDamage, then
         // `ExplosionPlayerDamage` at the wall's place with the wall as victim).
@@ -2602,6 +2673,7 @@ impl Gear {
                         _ => damage(dd),
                     };
                     let amount = base * if own { own_scale } else { 1.0 };
+                    debug!(%from, distance = dd, amount, own, "splash hit");
                     // Native marks only the dummies' hits, never a player's.
                     if who.is_none() {
                         v.push(out(To::Sender, TRACKED_DAMAGE, &marker(&space, mark, amount, pos, code)));
@@ -2676,6 +2748,7 @@ impl Gear {
                             since_spawn = self.mags.get(&id).is_none_or(|m| m.at_spawn != Some(at)),
                             nearest_dummy_m = nearest,
                             hits = hits.len(),
+                            distances = ?hits.iter().map(|h| h.2).collect::<Vec<_>>(),
                             "DETONATOR went off"
                         );
                         // Stuck to a wall, it does not hurt the far side.
@@ -3231,7 +3304,7 @@ impl Gear {
             || !self.oc_heals.is_empty()
             || !self.matrices.is_empty()
             || self.lives.values().any(|l| l.dead || l.lost_at.is_some())
-            || self.heat.values().any(|h| h.level > 0.0 || h.overheated.is_some());
+            || self.heat.values().any(|h| h.level > 0.0 || h.overheated || h.manual_vent);
         let timers = [
             self.later.iter().map(|(t, _, _)| *t).min(),
             self.stock_only.iter().map(|(t, _)| *t).min(),
@@ -4219,8 +4292,8 @@ mod tests {
     }
 
     /// Gun heat (native's per-slot meter): a step a shot, `[heat][0][slot]`
-    /// under the slot's key, full shows briefly then 0, and it drains after
-    /// the gun's cooldown delay.
+    /// under the slot's key, an overheat drains from full at the venting
+    /// rate, and it drains after the gun's cooldown delay.
     #[test]
     fn gun_heat_is_sent_per_slot() {
         let mut g = Gear::new();
@@ -4247,6 +4320,9 @@ mod tests {
         }
         assert_eq!(f32::from_bits(g.heat_vars(&players[..1])[0].1 as u32), 1.0);
         g.cool_guns(t0 + Duration::from_secs(1));
+        let venting = f32::from_bits(g.heat_vars(&players[..1])[0].1 as u32);
+        assert!(venting > 0.5 && venting < 1.0, "drains at the venting rate: {venting}");
+        g.cool_guns(t0 + Duration::from_secs(5));
         assert_eq!(f32::from_bits(g.heat_vars(&players[..1])[0].1 as u32), 0.0);
         // One shot drains back to 0 after its delay.
         let t1 = t0 + Duration::from_secs(2);
@@ -4257,6 +4333,52 @@ mod tests {
             g.cool_guns(t1 + Duration::from_millis(100 * i));
         }
         assert_eq!(f32::from_bits(g.heat_vars(&players[..1])[0].1 as u32), 0.0);
+    }
+
+    /// A manual vent (native 2026-11-16: 0.42, the client's vent events, then
+    /// full and down at 0.4/s; its end event, 0): PULSAR vents at 0.3/s.
+    /// Shots while venting add nothing; taking a gun from a station is 0.
+    #[test]
+    fn client_vent_events_drive_the_meter() {
+        let mut g = Gear::new();
+        let t0 = Instant::now();
+        let me = addr();
+        let heat = |g: &Gear| f32::from_bits(g.heat_vars(&[(me, 0)])[0].1 as u32);
+        for i in 0..5 {
+            g.heat_shot(me, 9.0, t0 + Duration::from_millis(100 * i));
+        }
+        let before = heat(&g);
+        assert!(before > 0.0 && before < 0.5, "{before}");
+        let v = t0 + Duration::from_millis(500);
+        g.vent_event(me, VENT_START_A, v);
+        g.vent_event(me, VENT_START_B, v);
+        assert_eq!(heat(&g), 1.0);
+        g.heat_shot(me, 9.0, v + Duration::from_millis(10));
+        g.cool_guns(v + Duration::from_secs(1));
+        assert!((heat(&g) - 0.7).abs() < 0.01, "PULSAR's 0.3/s: {}", heat(&g));
+        g.vent_event(me, VENT_END, v + Duration::from_millis(1200));
+        assert_eq!(heat(&g), 0.0);
+        g.cool_guns(v + Duration::from_secs(2));
+        assert_eq!(heat(&g), 0.0);
+        // A manual vent (native Fission: 0.67 down to 0 at the venting rate
+        // from the event's frame): PULSAR's 0.6/s, no cooldown delay.
+        let m = v + Duration::from_secs(10);
+        for i in 0..20 {
+            g.heat_shot(me, 9.0, m + Duration::from_millis(50 * i));
+        }
+        let at = m + Duration::from_millis(1000);
+        g.cool_guns(at);
+        let start = heat(&g);
+        g.vent_event(me, VENT_MANUAL, at);
+        g.cool_guns(at + Duration::from_millis(500));
+        assert!((start - heat(&g) - 0.3).abs() < 0.01, "0.6/s: {start} -> {}", heat(&g));
+        g.cool_guns(at + Duration::from_secs(3));
+        assert_eq!(heat(&g), 0.0);
+        // Shooting again builds up from 0; a gun taken from its stand is 0.
+        g.heat_shot(me, 9.0, v + Duration::from_secs(3));
+        assert!(heat(&g) > 0.0);
+        g.vent_event(me, GUN_TAKEN, v + Duration::from_secs(3));
+        assert_eq!(heat(&g), 0.0);
     }
 
     /// RIFLE as native shows it (social lobby recording 2026-11-16): a 4-shot
@@ -4586,6 +4708,7 @@ mod tests {
         assert_eq!(events(&g.hit_barrier(me, Some(b), target, 30.0, t0)), 0, "970: still down");
         let v = g.hit_barrier(me, Some(b), target, 30.0, t0);
         assert_eq!(events(&v), 2, "940: up");
+        assert_eq!(g.pillars_raised(), vec![261]);
         assert_eq!(&pillar_event(261)[..], &unhex("dabcc2ae120d9980c4b6bab2ee99ea6a05010d00ffffffff")[..]);
         assert_eq!(events(&g.hit_barrier(me, Some(b), target, 30.0, t0)), 0, "already up");
         // Even all its health gone: no break.
@@ -4596,6 +4719,7 @@ mod tests {
         assert_eq!(events(&early), 0);
         let down: Vec<Out> = g.due(t0 + PILLAR_UP).into_iter().map(|(_, o)| o).collect();
         assert_eq!(events(&down), 2, "down");
+        assert!(g.pillars_raised().is_empty());
         let full: Vec<Out> = g.due(t0 + PILLAR_UP + PILLAR_RESET_AFTER).into_iter().map(|(_, o)| o).collect();
         let dd = full.iter().find(|o| o.ty == DEAL_DAMAGE).expect("full health");
         assert_eq!(&dd.body[16..20], &1000f32.to_le_bytes());
@@ -4779,7 +4903,7 @@ mod tests {
         let path = std::env::var("REPLAY_CSV").expect("REPLAY_CSV");
         let out_path = std::env::var("REPLAY_OUT").expect("REPLAY_OUT");
         if std::env::var("REPLAY_LOG").is_ok() {
-            let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::new("info")).with_writer(std::io::stderr).try_init();
+            let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::new(std::env::var("REPLAY_LOG").unwrap_or_else(|_| "info".into()))).with_writer(std::io::stderr).try_init();
         }
         let mut team_at: HashMap<SocketAddr, Instant> = HashMap::new();
         let made = [
@@ -4802,8 +4926,25 @@ mod tests {
             .map_or_else(|| format!("{ty:#x}"), |(_, n)| (*n).to_string())
         };
         let mut g = Gear::new();
+        // A match recording: `REPLAY_LEVEL=dyson|combustion|fission|gauss`.
+        match std::env::var("REPLAY_LEVEL").as_deref() {
+            Ok("dyson") => g.set_match(super::super::combat::LEVEL_DYSON),
+            Ok("combustion") => g.set_match(super::super::combat::LEVEL_COMBUSTION),
+            Ok("fission") => g.set_match(super::super::combat::LEVEL_FISSION),
+            Ok("gauss") => g.set_match(super::super::combat::LEVEL_GAUSS),
+            _ => {}
+        }
         let t0 = Instant::now();
         let peer = |n: u32| -> SocketAddr { format!("10.0.0.1:{}", 20000 + n).parse().expect("addr") };
+        // A match's teams (from the backend, not the lobby's orbs):
+        // `REPLAY_TEAMS=0:0,1:1` (recording peer:team, 0 blue, 1 orange).
+        for pair in std::env::var("REPLAY_TEAMS").unwrap_or_default().split(',').filter(|x| !x.is_empty()) {
+            if let Some((p, t)) = pair.split_once(':')
+                && let (Ok(p), Ok(t)) = (p.trim().parse::<u32>(), t.trim().parse::<u8>())
+            {
+                g.teams.insert(peer(p), t);
+            }
+        }
         let mut log = String::new();
         let f = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&path).expect("csv"));
         for line in f.lines().skip(1) {

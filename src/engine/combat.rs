@@ -268,12 +268,31 @@ fn gear_handles(level: u64) -> &'static [u16] {
 /// celebration waited for the next grab, and the doors to the next section
 /// stayed shut (unloaded map past them).
 /// - The payload's own checkpoint event (its handle, filter 5): checkpoint 1
-///   (trackpoint 58), checkpoint 2 (64), the end (95).
+///   (trackpoint 58), checkpoint 2 (64); the end's is `FISSION_PAYLOAD_HOME`.
 /// - The level's toggle (`FISSION_TOGGLE`, filter 13) on its doors and
 ///   lights: 58 0xf1; 61 0xef, 0xf0; 64 0xf4..0xf6; 74 to 93 0xf2, 0xf3.
 /// - An all-ones symbol on handle 0xeb (58) and 0xec (64), filter 5.
-const FISSION_PAYLOAD_EVENTS: [(u16, u64); 3] = [(58, 0x08c9_92f5_e37f_6056), (64, 0x7522_f800_0ac7_d5e8), (95, 0x4ea8_7836_8609_da77)];
+const FISSION_PAYLOAD_EVENTS: [(u16, u64); 2] = [(58, 0x08c9_92f5_e37f_6056), (64, 0x7522_f800_0ac7_d5e8)];
+/// Native Fission 2026-12-08, the payload home: trackpoint 95, its misc state
+/// 8, the level's end vars (`combat_fission_track_vars.txt`, 0x5f) a frame
+/// later, then this on the payload (filter 5) a frame after that: the
+/// payload's explosion. Ours sent it with the trackpoint, before the state
+/// and the vars, and the payload never blew up.
+const FISSION_PAYLOAD_HOME: u64 = 0x4ea8_7836_8609_da77;
 const FISSION_TOGGLE: u64 = 0x8099_0d12_aec2_bcda;
+/// Native Fission 2026-12-08: each end-game pillar has a level var, 1.0 while
+/// it is down and 0 while it is raised, set a frame after its raise and lower
+/// events (ours sent the events only, and the pillars never moved). Handles
+/// 0x101, 0x102 and 0x107 were never shot in the recording: their vars are
+/// three of `8088bb2ff0100a93`, `b6504aac9c39a815`, `c768d42a5062d9dd`, but
+/// which is which is not known.
+const FISSION_PILLAR_VARS: [(u16, u64); 5] = [
+    (0x100, 0xd910_d549_8527_2e35),
+    (0x103, 0x9ef0_ba4c_2555_fd7b),
+    (0x104, 0xf1b0_25a9_3c4b_7b5b),
+    (0x105, 0xefc8_24ca_e90e_8cb3),
+    (0x106, 0xa828_4bcf_497c_5ffd),
+];
 /// The payload's checkpoint events (Fission sends them with its trackpoint
 /// events; every other payload map when the checkpoint is reached).
 const PAYLOAD_CHECKPOINT_EVENTS: [u64; 2] = [0x08c9_92f5_e37f_6056, 0x7522_f800_0ac7_d5e8];
@@ -292,6 +311,10 @@ const EV_PAYLOAD_CONTESTED: u64 = 0x7446_60de_b960_f168;
 const EV_PAYLOAD_REVERSING: u64 = 0xe095_32af_6893_5fa1;
 const EV_PAYLOAD_ACCELERATED: u64 = 0xa501_c1e7_9e02_e73a;
 const EV_PAYLOAD_RETURNED: u64 = 0x4fbc_9877_5b1f_21ec;
+/// Native Gauss and Fission (2026-11-16, 2026-12-08), on the payload (filter
+/// 5), first of the feedback: attackers get on or all off it, or it goes
+/// contested or stops being contested.
+const EV_PAYLOAD_CLAIM: u64 = 0x2ba3_16f0_11d1_19d3;
 
 /// The feedback events for the payload's misc state going `old` -> `new`
 /// (`state, attackers, defenders, direction`); `origin`: a claiming attacker.
@@ -301,6 +324,9 @@ fn payload_feedback(old: (u16, u8, u8, i8), new: (u16, u8, u8, i8), handle: u16,
     let ev = |sym| Out::Event(sym, OBJECT_MODULE, handle, FILTER_ALL);
     let from = |sym| Out::Reliable(COMPONENT_EVENT, component_event_from(sym, OBJECT_MODULE, handle, FILTER_ALL, origin).to_vec());
     let mut v = Vec::new();
+    if (a > 0) != (oa > 0) || (a > 0 && (d > 0) != (od > 0)) {
+        v.push(ev(EV_PAYLOAD_CLAIM));
+    }
     if s == PAYLOAD_FLOORED && os != PAYLOAD_FLOORED {
         v.push(ev(EV_PAYLOAD_RETURNED));
     }
@@ -942,6 +968,11 @@ pub struct Combat {
     in_overtime: bool,
     /// Entrants locked early (nearly decided).
     early_lock: bool,
+    /// `FISSION_PAYLOAD_HOME` due on the payload (handle) and the steps left
+    /// before it (native: two frames after the payload's state 8).
+    home_fx: Option<(u16, u8)>,
+    /// Fission's raised pillars (`FISSION_PILLAR_VARS`).
+    pillars_raised: Vec<u16>,
     script: Script,
     /// Slots with a hand on the payload (their touch states).
     holders: Vec<u8>,
@@ -1039,6 +1070,8 @@ impl Combat {
             capture_reset_sent: false,
             in_overtime: false,
             early_lock: false,
+            home_fx: None,
+            pillars_raised: Vec::new(),
             script: Script::of(level),
             holders: Vec::new(),
             team_slots: Vec::new(),
@@ -1120,6 +1153,8 @@ impl Combat {
         }
         if let Some(p) = &self.payload {
             v.extend(self.payload_vars(p));
+            // Native Fission: `overtime` 1 from the overtime events on.
+            v.push((super::msg::VAR_OVERTIME, Val::Lo8(u8::from(self.in_overtime))));
         }
         if self.private {
             v.push((VAR_BLUE_READY, Val::Lo8(u8::from(self.ready[0]))));
@@ -1134,7 +1169,24 @@ impl Combat {
         }
         self.script.vars(&mut v);
         v.extend(self.track_set.iter().copied());
+        if self.level == LEVEL_FISSION {
+            v.extend(FISSION_PILLAR_VARS.iter().map(|&(h, var)| (var, Val::F32(if self.pillars_raised.contains(&h) { 0.0 } else { 1.0 }))));
+        }
         v
+    }
+
+    /// `overtime_progress`: 0 until the attackers first claim, then 1; in
+    /// overtime what is left of it (native drains it over 4 s, held while
+    /// contested).
+    fn overtime_progress(&self, p: &Payload) -> f32 {
+        let grace = f(&self.settings, "/round_timers/overtime", 0.0);
+        if self.in_overtime && grace > 0.0 {
+            (self.overtime / grace).clamp(0.0, 1.0)
+        } else if p.claimed_once {
+            1.0
+        } else {
+            0.0
+        }
     }
 
     /// The payload's HUD vars (see their notes), and a private match's
@@ -1161,7 +1213,7 @@ impl Combat {
             (VAR_ATTACKER_CLAIM, Val::Lo32(u32::from(att > 0))),
             (VAR_ATTACKER_FLAG, Val::Lo8(u8::from(att > 0))),
             (VAR_DEFENDER_CLAIM, Val::Lo32(u32::from(def))),
-            (VAR_OVERTIME_PROGRESS, Val::F32(if p.claimed_once { 1.0 } else { 0.0 })),
+            (VAR_OVERTIME_PROGRESS, Val::F32(self.overtime_progress(p))),
         ];
         match self.level {
             LEVEL_FISSION => v.push((VAR_CLAIM_STATE_FISSION, Val::Raw(claim))),
@@ -1376,6 +1428,7 @@ impl Combat {
     /// Back to the start: waiting for players (public) or for ready
     /// (private), the payload back at the start when `reset_payload`.
     fn reset_to_waiting(&mut self, reset_payload: bool) -> Vec<Out> {
+        self.home_fx = None;
         let mut out = Vec::new();
         self.states.clear();
         self.rounds_won = [0; 2];
@@ -1512,6 +1565,10 @@ impl Combat {
     }
 
     /// The barriers that are down now (their handles).
+    pub fn set_pillars_raised(&mut self, raised: Vec<u16>) {
+        self.pillars_raised = raised;
+    }
+
     pub fn set_barriers_down(&mut self, down: Vec<u16>) {
         self.script.down = down;
     }
@@ -1590,6 +1647,12 @@ impl Combat {
         let mut out = Vec::new();
         if std::mem::take(&mut self.gear_show_again) {
             out.extend(self.gear_show());
+        }
+        if let Some((h, left)) = self.home_fx {
+            self.home_fx = left.checked_sub(1).map(|l| (h, l));
+            if left == 0 {
+                out.push(Out::Event(FISSION_PAYLOAD_HOME, OBJECT_MODULE, h, FILTER_ALL));
+            }
         }
         if let Some(s) = self.states.pop_front() {
             self.state = s;
@@ -1779,6 +1842,9 @@ impl Combat {
         p.state = PAYLOAD_OVER;
         let (_, att, def, dir) = p.sent.unwrap_or((0, 0, 0, 0));
         p.sent = Some((PAYLOAD_OVER, att, def, dir));
+        if self.level == LEVEL_FISSION && p.dist >= p.track.end() {
+            self.home_fx = Some((p.handle, 1));
+        }
         vec![Out::Reliable(PAYLOAD_MISC, misc(p.handle, (PAYLOAD_OVER, att, def, dir)))]
     }
 
@@ -1852,6 +1918,7 @@ impl Combat {
             self.clock -= dt;
         }
         let mut claimed = false;
+        let mut contested = false;
         let speed_max = f(&self.settings, "/payload/payload_speed_max_mps", 1.25);
         let multi = |n: u8| match n {
             0 | 1 => f(&self.settings, "/payload/payload_speed_multi_attacker_1", 1.0),
@@ -1871,6 +1938,7 @@ impl Combat {
             let near = |team: u8| players.iter().filter(|(t, alive, _, slot)| *t == team && *alive && holders.contains(slot)).count() as u8;
             let (att, def) = (near(1), near(0));
             claimed = att > 0;
+            contested = att > 0 && def > 0;
             let last_cp = p.next.checked_sub(1).map_or(0.0, |i| p.track.checkpoints[i]);
             // Rolled back onto a checkpoint it sits just before it (native
             // reports the trackpoint before the checkpoint's).
@@ -1985,26 +2053,15 @@ impl Combat {
             let state = (p.state, att, def, dir);
             if p.sent != Some(state) {
                 let origin = players.iter().find(|(t, alive, _, slot)| *t == 1 && *alive && holders.contains(slot)).map_or(u32::MAX, |pl| u32::from(pl.3));
+                // Native: the state, then its events.
+                out.push(Out::Reliable(PAYLOAD_MISC, misc(p.handle, state)));
                 out.extend(payload_feedback(p.sent.unwrap_or((0, 0, 0, 0)), state, p.handle, origin));
                 p.sent = Some(state);
-                out.push(Out::Reliable(PAYLOAD_MISC, misc(p.handle, state)));
             }
             if !self.early_lock && p.dist >= LOCK_AT_TRACK * p.track.end() {
                 self.early_lock = true;
                 tracing::info!(dist = p.dist, "payload nearly home: entrants locked");
                 out.push(Out::Lock);
-            }
-            let tp = p.track.trackpoint(p.dist);
-            if tp != p.cur_tp {
-                p.cur_tp = tp;
-                let mut b = p.handle.to_le_bytes().to_vec();
-                b.extend_from_slice(&tp.to_le_bytes());
-                if tp > p.best_tp {
-                    first_reach = Some((p.best_tp, tp));
-                    p.best_tp = tp;
-                    out.push(Out::Reliable(PAYLOAD_TRACKPOINT, b.clone()));
-                }
-                out.push(Out::Reliable(PAYLOAD_POS, b));
             }
             // Clients draw the payload a little ahead of the server's (they
             // run it on from its last speed), so players let go when they see
@@ -2035,6 +2092,21 @@ impl Combat {
                     reached = Some(p.next);
                 }
                 p.next += 1;
+            }
+            // After the snap: the end's last stretch (Fission 94 -> 95) is
+            // 0.11 m, and snapped home from short of it, 95 never counted (no
+            // end vars, no explosion).
+            let tp = p.track.trackpoint(p.dist);
+            if tp != p.cur_tp {
+                p.cur_tp = tp;
+                let mut b = p.handle.to_le_bytes().to_vec();
+                b.extend_from_slice(&tp.to_le_bytes());
+                if tp > p.best_tp {
+                    first_reach = Some((p.best_tp, tp));
+                    p.best_tp = tp;
+                    out.push(Out::Reliable(PAYLOAD_TRACKPOINT, b.clone()));
+                }
+                out.push(Out::Reliable(PAYLOAD_POS, b));
             }
         }
         if let Some((from, to)) = first_reach {
@@ -2092,15 +2164,19 @@ impl Combat {
         } else if self.clock <= 0.0 {
             self.clock = 0.0;
             let grace = f(&self.settings, "/round_timers/overtime", 0.0);
-            if claimed && grace > 0.0 {
+            // Native Fission 2026-12-08: attackers alone keep overtime
+            // full; contested, it holds where it is (0.748 for 2.7 s); with
+            // no attacker on it, it drains over `overtime` seconds (0.25/s),
+            // and at 0 the defenders win. Ours refilled it while contested.
+            if claimed && grace > 0.0 && !self.in_overtime {
                 self.overtime = grace;
-                if !self.in_overtime {
-                    self.in_overtime = true;
-                    tracing::info!("payload overtime");
-                    out.extend([self.event(EV_OVERTIME_A), self.event(EV_OVERTIME_B)]);
-                }
-            } else if self.overtime > 0.0 {
-                self.overtime -= dt;
+                self.in_overtime = true;
+                tracing::info!(contested, "payload overtime");
+                out.extend([self.event(EV_OVERTIME_A), self.event(EV_OVERTIME_B)]);
+            } else if claimed && grace > 0.0 && !contested {
+                self.overtime = grace;
+            } else if !contested && self.overtime > 0.0 {
+                self.overtime = (self.overtime - dt).max(0.0);
             }
             if self.overtime <= 0.0 && self.private && self.payload.is_some() && self.half == 1 {
                 out.extend(self.end_half());
@@ -2241,6 +2317,9 @@ impl Combat {
             let (_, att, def, dir) = p.sent.unwrap_or((0, 0, 0, 0));
             p.sent = Some((PAYLOAD_OVER, att, def, dir));
             v.push(Out::Reliable(PAYLOAD_MISC, misc(p.handle, (PAYLOAD_OVER, att, def, dir))));
+            if self.level == LEVEL_FISSION && p.dist >= p.track.end() {
+                self.home_fx = Some((p.handle, 1));
+            }
         }
         v
     }
@@ -2553,6 +2632,46 @@ mod tests {
         assert!((f[0] * g[0] + f[2] * g[2]) != 0.0);
     }
 
+    /// Native Fission 2026-12-08, the payload home: state 8 with the level's
+    /// end vars, then the explosion event two steps later (not with the
+    /// trackpoint, before the state, as ours sent it).
+    #[test]
+    fn fission_payload_home_explodes_after_its_state() {
+        let mut c = playing(fission());
+        {
+            let p = c.payload.as_mut().expect("p");
+            p.dist = p.track.end() - 0.5;
+            p.next = p.track.checkpoints.len() - 1;
+        }
+        let home = Out::Event(FISSION_PAYLOAD_HOME, OBJECT_MODULE, 0x60, FILTER_ALL);
+        let mut v = Vec::new();
+        while c.winner.is_none() {
+            let me = on_payload(&mut c, 1);
+            v = c.step(0.05, &[me]);
+        }
+        assert!(!v.contains(&home), "{v:?}");
+        let over = v.iter().position(|o| matches!(o, Out::Reliable(PAYLOAD_MISC, b) if b[2] == PAYLOAD_OVER as u8)).expect("state 8");
+        assert!(v[over..].iter().all(|o| *o != home));
+        assert!(c.vars().contains(&(0x68c1_0158_76b0_7184, Val::Raw(0x0000_ffff_ffff_0501))));
+        assert!(!c.step(0.05, &[]).contains(&home));
+        assert_eq!(c.step(0.05, &[]).iter().filter(|o| **o == home).count(), 1);
+        assert!(!c.step(0.05, &[]).contains(&home));
+    }
+
+    /// Native Fission 2026-12-08: a raised pillar's var is 0, 1.0 down.
+    #[test]
+    fn fission_pillar_vars_follow_the_pillars() {
+        let mut c = playing(fission());
+        let var = |c: &Combat, k| c.vars().into_iter().find(|(v, _)| *v == k).map(|(_, x)| x);
+        assert_eq!(var(&c, 0xefc8_24ca_e90e_8cb3), Some(Val::F32(1.0)));
+        c.set_pillars_raised(vec![0x105]);
+        assert_eq!(var(&c, 0xefc8_24ca_e90e_8cb3), Some(Val::F32(0.0)));
+        assert_eq!(var(&c, 0xd910_d549_8527_2e35), Some(Val::F32(1.0)));
+        // The tag stays the baseline's.
+        assert_eq!(Val::F32(0.0).resolve(0x26ff_2439_3f80_0000), 0x26ff_2439_0000_0000);
+        assert!(var(&playing(gauss()), 0xefc8_24ca_e90e_8cb3).is_none());
+    }
+
     /// The payload never pitches: level all along Fission's track, the lift's
     /// edge included (it dived nose-down there).
     #[test]
@@ -2598,6 +2717,57 @@ mod tests {
         // 76 m + 1.25 m/s: checkpoint 1 (77.8 m) within overtime.
         assert!((c.clock - 120.0).abs() < 0.5, "{}", c.clock);
         assert_eq!(c.payload.as_ref().expect("p").state, PAYLOAD_CELEBRATING);
+    }
+
+    /// Native Fission 2026-12-08: overtime begins contested; `overtime` 1;
+    /// contested, the meter holds; nobody attacking, it drains at 0.25/s;
+    /// attackers alone, full again; drained, the defenders win.
+    #[test]
+    fn fission_overtime_holds_contested_and_drains_unclaimed() {
+        let mut c = playing(fission());
+        c.clock = 0.05;
+        {
+            let p = c.payload.as_mut().expect("p");
+            p.dist = 150.0;
+            p.next = 2;
+        }
+        let progress = |c: &Combat| c.vars().into_iter().find(|(k, _)| *k == VAR_OVERTIME_PROGRESS).map(|(_, v)| v);
+        let both = |c: &mut Combat| {
+            c.holders = vec![0, 1];
+            let p = c.payload.as_ref().expect("p");
+            let at = Some(p.track.pos(p.dist));
+            [(1u8, true, at, 0u8), (0u8, true, at, 1u8)]
+        };
+        let mut v = Vec::new();
+        for _ in 0..5 {
+            let ps = both(&mut c);
+            v.extend(c.step(0.1, &ps));
+        }
+        assert!(c.in_overtime && v.iter().filter(|o| matches!(o, Out::Event(EV_OVERTIME_A | EV_OVERTIME_B, ..))).count() == 2);
+        assert!(c.vars().contains(&(crate::engine::msg::VAR_OVERTIME, Val::Lo8(1))));
+        assert_eq!(progress(&c), Some(Val::F32(1.0)));
+        // Nobody attacking for 1 s: 0.75 left.
+        for _ in 0..10 {
+            c.step(0.1, &[]);
+        }
+        let Some(Val::F32(left)) = progress(&c) else { panic!() };
+        assert!((left - 0.75).abs() < 0.01, "{left}");
+        // Contested: held.
+        for _ in 0..20 {
+            let ps = both(&mut c);
+            c.step(0.1, &ps);
+        }
+        assert_eq!(progress(&c), Some(Val::F32(left)));
+        // Attackers alone: full again.
+        let me = on_payload(&mut c, 1);
+        c.step(0.1, &[me]);
+        assert_eq!(progress(&c), Some(Val::F32(1.0)));
+        assert!(c.winner.is_none());
+        // Then nobody: drained in 4 s, blue wins.
+        for _ in 0..45 {
+            c.step(0.1, &[]);
+        }
+        assert_eq!(c.winner, Some(Winner::Blue));
     }
 
     /// Native Fission: entrants lock at 90% of the track, before the end;
@@ -3159,15 +3329,19 @@ mod tests {
         let ev = |s| Out::Event(s, OBJECT_MODULE, 0xd0, FILTER_ALL);
         let from = |s, o| Out::Reliable(COMPONENT_EVENT, component_event_from(s, OBJECT_MODULE, 0xd0, FILTER_ALL, o).to_vec());
         let f = |a, b| payload_feedback(a, b, 0xd0, 4);
-        assert_eq!(f((0, 0, 0, 0), (0, 1, 0, 1)), vec![from(EV_PAYLOAD_MOBILIZED, 4)]);
+        assert_eq!(f((0, 0, 0, 0), (0, 1, 0, 1)), vec![ev(EV_PAYLOAD_CLAIM), from(EV_PAYLOAD_MOBILIZED, 4)]);
         // Held at a checkpoint: still mobilized.
-        assert_eq!(f((1, 0, 0, 0), (1, 1, 0, 0)), vec![from(EV_PAYLOAD_MOBILIZED, 4)]);
+        assert_eq!(f((1, 0, 0, 0), (1, 1, 0, 0)), vec![ev(EV_PAYLOAD_CLAIM), from(EV_PAYLOAD_MOBILIZED, 4)]);
         assert_eq!(f((0, 1, 0, 1), (0, 2, 0, 1)), vec![ev(EV_PAYLOAD_ACCELERATED)]);
         assert_eq!(f((0, 2, 0, 1), (0, 1, 0, 1)), vec![]);
-        assert_eq!(f((0, 1, 0, 1), (0, 1, 1, 0)), vec![from(EV_PAYLOAD_CONTESTED, 4)]);
+        assert_eq!(f((0, 1, 0, 1), (0, 1, 1, 0)), vec![ev(EV_PAYLOAD_CLAIM), from(EV_PAYLOAD_CONTESTED, 4)]);
         assert_eq!(f((0, 1, 1, 0), (0, 2, 1, 0)), vec![]);
         // Contested back to attackers alone: mobilized again.
-        assert_eq!(f((0, 2, 1, 0), (0, 2, 0, 1)), vec![from(EV_PAYLOAD_MOBILIZED, 4)]);
+        assert_eq!(f((0, 2, 1, 0), (0, 2, 0, 1)), vec![ev(EV_PAYLOAD_CLAIM), from(EV_PAYLOAD_MOBILIZED, 4)]);
+        // Native Fission 585.02: the attacker off, the defender pushes it back.
+        assert_eq!(f((0, 1, 1, 0), (0, 0, 1, -1)), vec![ev(EV_PAYLOAD_CLAIM), ev(EV_PAYLOAD_REVERSING)]);
+        // A defender alone gets on: no claim event.
+        assert_eq!(f((0, 0, 0, 0), (0, 0, 1, -1)), vec![ev(EV_PAYLOAD_REVERSING)]);
         assert_eq!(f((0, 0, 0, 0), (0, 0, 0, -1)), vec![ev(EV_PAYLOAD_REVERSING)]);
         assert_eq!(f((0, 0, 0, -1), (0, 0, 1, -1)), vec![]);
         assert_eq!(f((0, 0, 0, -1), (PAYLOAD_FLOORED, 0, 0, 0)), vec![ev(EV_PAYLOAD_RETURNED)]);
