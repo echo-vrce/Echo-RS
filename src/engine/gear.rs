@@ -48,8 +48,6 @@ pub const SET_BITS: u64 = h("SR15NetSetBits");
 /// `SR15NetComponentEvent` symbols the client sends crossing the combat area's edge.
 pub const AREA_ENTER_EVENT: u64 = 0x635d_09de_ff71_64c0;
 pub const AREA_LEAVE_EVENT: u64 = 0x635d_09de_ff71_64c1;
-/// Native freed a leaver's stations 3.3, 3.6 and 4.7 s after its leave event.
-const LEAVE_DELAY: Duration = Duration::from_millis(3500);
 /// How often `due` runs while something it steps on wall time is going
 /// (the tick drive's service rate).
 pub const GEAR_POLL: Duration = Duration::from_millis(10);
@@ -104,10 +102,15 @@ const WAR_ROOM_SPACE: [u8; 8] = [0x0b, 0xef, 0x8d, 0x10, 0x9e, 0xaf, 0xa1, 0x08]
 /// ordnance templates), then the owner's client sets it off.
 const ORDNANCE_HEALTH: f32 = 9999.0;
 /// Native's barrier break: `DealDamage` 0 in the hit's frame, the break event
-/// and `DealDamage` 0 again a frame later (10 ms), and the level script's own
-/// event a frame after that (Dyson and Gauss recordings).
-const BREAK_EVENT_AFTER: Duration = Duration::from_millis(10);
-const BREAK_ECHO_AFTER: Duration = Duration::from_millis(17);
+/// and `DealDamage` 0 again a frame later, and the level script's own event a
+/// frame after that (Dyson and Gauss recordings; 8 ms apart at the lobby's
+/// 120 Hz, 2026-12-08).
+fn break_event_after() -> Duration {
+    frame_dt()
+}
+fn break_echo_after() -> Duration {
+    frame_dt() * 2
+}
 /// A respawn: the event and full health, then the script's event a frame later.
 const RESPAWN_ECHO_AFTER: Duration = Duration::from_millis(7);
 /// Fission's end-game pillars (the climax sublevel's damageables, 1000
@@ -145,21 +148,31 @@ const HURT_ORDNANCE: u32 = 2;
 /// DETONATOR damage (native: 65 on a dummy, killed a player at 27).
 const DET_DAMAGE: f32 = 65.0;
 const DET_RADIUS: f64 = 1.5;
-/// How far a det reaches barriers, and its damage to one at a distance:
-/// full to 1 m, then down to 40% at the edge. Native's hits fit a 3 m edge:
-/// Surge (2026-11-21) took 101.79 off a barrier 1.93 m from the blast, Dyson
-/// 97 at about 2 m (our 2.5 m edge gave 88 and 84).
-const DET_BARRIER_REACH: f32 = 3.0;
+/// A det's damage to a barrier at a distance: full to 1 m, then down to 40%
+/// at 3 m. Native's hits fit that: Surge (2026-11-21) took 101.79 off a
+/// barrier 1.93 m from the blast, Dyson 97 at about 2 m (a 2.5 m edge gave 88
+/// and 84).
+const DET_FALLOFF_EDGE: f32 = 3.0;
+/// How far a det reaches barriers: past native's hits at 2 m, short of the
+/// barrier native left alone 2.93 m from a det (social lobby, 2026-12-08).
+const DET_BARRIER_REACH: f32 = 2.5;
 fn det_barrier_falloff(d: f32) -> f32 {
-    let f = if d <= 1.0 { 1.0 } else { 1.0 - 0.6 * ((d - 1.0) / (DET_BARRIER_REACH - 1.0)).clamp(0.0, 1.0) };
+    let f = if d <= 1.0 { 1.0 } else { 1.0 - 0.6 * ((d - 1.0) / (DET_FALLOFF_EDGE - 1.0)).clamp(0.0, 1.0) };
     DET_DAMAGE * f
 }
-/// Health regeneration, as native did it: 12.4 s after the last loss, about
-/// 73 health a second (kind 8) up to full, then a plain full-health broadcast.
-const REGEN_DELAY: Duration = Duration::from_millis(12_400);
-const REGEN_PER_SEC: f32 = 73.0;
-const REGEN_STEP: Duration = Duration::from_millis(50);
+/// Health regeneration, as native did it (social lobby, 2026-12-08): 11.5 s
+/// after the last loss, one broadcast every server frame (+0.62 at 120 Hz:
+/// full in 1.5 s) carrying the last hit with its kind + 8 (2 -> 10, 4 -> 12),
+/// one more at full, then the last hit's own record at full.
+const REGEN_DELAY: Duration = Duration::from_millis(11_500);
+const REGEN_PER_SEC: f32 = FULL_HEALTH / 1.5;
+const REGEN_STEP: Duration = Duration::from_millis(8);
 const HURT_REGEN: u32 = 8;
+/// One server frame (`--frame-hz`, native 120): regeneration and the other
+/// stepped timers go once a frame, as native's did.
+fn frame_dt() -> Duration {
+    Duration::from_secs_f64(1.0 / super::session::frame_hz().max(1) as f64)
+}
 /// Ordnance items (`SpawnMagazine` bytes 24..32).
 const ITEM_DET: [u8; 8] = [0xfe, 0xe7, 0x94, 0xa8, 0xb1, 0xd0, 0xe8, 0xc8];
 const ITEM_STUN: [u8; 8] = [0xbe, 0x0b, 0x67, 0x29, 0x48, 0x3e, 0xc3, 0xc8];
@@ -174,8 +187,12 @@ const ITEM_ARC: [u8; 8] = [0xe9, 0xf0, 0x91, 0xa8, 0xb1, 0xd0, 0xe8, 0xc8];
 const TAC_POINT: u64 = 0xe32d_c7ca_d686_4aa4;
 /// UMBRAL VEIL's tac mod (EchoCombat's `smoke`).
 const TAC_SMOKE: u64 = crate::wire::symbol::symbol("smoke");
-/// INSTANT REPAIR (`grenade_properties.burst`).
-const ITEM_BURST: [u8; 8] = [0xe9, 0xed, 0x9c, 0xa8, 0xb1, 0xd0, 0xe8, 0xc8];
+/// INSTANT REPAIR (`grenade_properties.burst`): `symbol("burst")`. Before
+/// 0.4.7 this held `symbol("loc")` (the TRANSLOCATOR), so an INSTANT REPAIR
+/// healed nobody and a TRANSLOCATOR healed.
+const ITEM_BURST: [u8; 8] = crate::wire::symbol::symbol("burst").to_le_bytes();
+/// TRANSLOCATOR (`grenade_properties.loc`): its client says used itself.
+const ITEM_LOC: [u8; 8] = crate::wire::symbol::symbol("loc").to_le_bytes();
 /// A bullet collision's target (bytes 32..40) is a pool handle when its kind
 /// (bytes 36..40) is 1: `[index u16][generation u16]`.
 const HANDLE_KIND: [u8; 4] = [1, 0, 0, 0];
@@ -443,14 +460,28 @@ const SPAWN_SETTLE: Duration = Duration::from_secs(2);
 /// Gear stations: eight sets of fifteen bits, one bit per player slot.
 const STATIONS: u32 = 8;
 const STATION_SLOTS: u32 = 15;
-/// The area's training dummies, where native reports them hit, and the hit code
-/// native's markers carry for each (`LocallyTrackedDamage` byte 32). They sway.
-const DUMMIES: &[([f32; 3], u32)] = &[
-    ([f32::from_bits(0x422f_ccec), f32::from_bits(0x3f8f_c60a), f32::from_bits(0xc1cb_6388)], 0x17),
-    ([55.8, 1.6, -5.25], 0x0d),
-    ([50.26, 4.91, -8.09], 0x16),
+/// The area's training dummies: each body part's place, where native's splash
+/// markers report it hit (the same bytes for every blast), and the hit code
+/// native's markers carry for each (`LocallyTrackedDamage` byte 32). Dummy
+/// 0x0d's three parts are native's (lobby recordings 2026-11-16 and
+/// 2026-12-08); 0x17's two, where native's METEOR and DOT FIELD marked it
+/// (2026-11-16); 0x16's single place, where native marked it.
+const DUMMIES: &[(&[[f32; 3]], u32)] = &[
+    (&[[f32::from_bits(0x422f_ccec), f32::from_bits(0x3f8f_c60a), f32::from_bits(0xc1cb_6388)], [f32::from_bits(0x4230_9c5c), f32::from_bits(0x3f9c_c266), f32::from_bits(0xc1c9_4d74)]], 0x17),
+    (
+        &[
+            [f32::from_bits(0x425f_0a45), f32::from_bits(0x3fa3_799c), f32::from_bits(0xc09d_0ef3)],
+            [f32::from_bits(0x425f_7ee4), f32::from_bits(0x3ffe_da2f), f32::from_bits(0xc0b3_1cdf)],
+            [f32::from_bits(0x425f_691a), f32::from_bits(0x401c_a014), f32::from_bits(0xc0b3_e06d)],
+        ],
+        0x0d,
+    ),
+    (&[[50.26, 4.91, -8.09]], 0x16),
 ];
-const DUMMY_RADIUS: f32 = 0.8;
+/// A dummy part's size: a blast reaches it this much further, and a METEOR's
+/// falloff is measured from its surface (native: 40 at 1.17 m from the part,
+/// 20 at 1.75 m, halfway down its 1.0-1.75 m falloff).
+const DUMMY_PART_RADIUS: f32 = 0.375;
 /// A match's war rooms' twelve training dummies (the war room level's
 /// damageables, `0bef8d109eafa108`, pool slots 0..11): their bodies, 1.3 m over
 /// the actors' places (bullets hit them 1.2-1.4 m up), and their pool slot,
@@ -555,14 +586,29 @@ fn health_body(owner: [u8; 8], slot: u32, life: &Life, entry: bool) -> Vec<u8> {
     b
 }
 
-/// A health broadcast for health coming back (regen, heals), as native's
-/// regen sends it: the regen kind until full, and ffffffff at 28 (no hit).
+/// A health broadcast for health coming back (heals): the regen kind until
+/// full, and ffffffff at 28 (no hit).
 fn regen_body(owner: [u8; 8], slot: u32, life: &Life) -> Vec<u8> {
     let mut shown = *life;
     shown.hurt = if life.full() { None } else { Some((HURT_REGEN, [0.0; 3], [0; 8], [0.0; 3])) };
     let mut b = health_body(owner, slot, &shown, false);
     b[28..32].copy_from_slice(&[0xff; 4]);
     b
+}
+
+/// Native's regen broadcast: the last hit kept (place, cause, flag 0) with
+/// its kind + 8. With no hit kept, as `regen_body`.
+fn regen_tick_body(owner: [u8; 8], slot: u32, life: &Life) -> Vec<u8> {
+    let Some((kind, pos, cause, dir)) = life.hurt else {
+        let mut shown = *life;
+        shown.hurt = Some((HURT_REGEN, [0.0; 3], [0; 8], [0.0; 3]));
+        let mut b = health_body(owner, slot, &shown, false);
+        b[28..32].copy_from_slice(&[0xff; 4]);
+        return b;
+    };
+    let mut shown = *life;
+    shown.hurt = Some((kind | HURT_REGEN, pos, cause, dir));
+    health_body(owner, slot, &shown, false)
 }
 
 /// A hit of `amount` on `shield` over `core` (`ProcessDamageServer`): what
@@ -584,9 +630,20 @@ const MAG_USED: [u8; 8] = [0x62, 0x81, 0xfb, 0x26, 0x1b, 0x84, 0xf5, 0x33];
 /// Ordnance in hand (spawned, or picked back up) and let go of.
 const MAG_HELD: [u8; 8] = [0x1b, 0x0b, 0x21, 0x1b, 0x29, 0xd4, 0xd2, 0x41];
 const MAG_RELEASED: [u8; 8] = [0x63, 0x88, 0xfd, 0x28, 0x03, 0x87, 0xe3, 0x23];
+/// An ARC MINE armed (the server's own state, lobby 2026-12-08).
+const MAG_ARMED: [u8; 8] = [0x39, 0x86, 0xbe, 0x89, 0x8d, 0xde, 0xd9, 0x56];
+/// The armed state came 3.26 s after the client's stuck state: its
+/// `arming_length` (3.5) counted from slightly before the client said so.
+const ARC_ARM_LEAD: f32 = 0.24;
 /// Second half of every `CooldownActive` the native server sent.
 const COOLDOWN_TAIL: [u8; 8] = [0x58, 0xc5, 0x1a, 0x93, 0x3f, 0xe3, 0x35, 0x56];
 const DESTROY_AFTER: Duration = Duration::from_millis(2500);
+/// INSTANT REPAIR (lobby 2026-12-08): its client says thrown when it pops;
+/// native heals at once, then sends the used state and the cooldown itself
+/// 110 ms later.
+const BURST_USED_AFTER: Duration = Duration::from_millis(110);
+/// A DETONATOR's used state after its blast (native server recordings: 108-129 ms).
+const DET_USED_AFTER: Duration = Duration::from_millis(110);
 const BITS: usize = 120;
 
 /// Seconds from thrown to used, by ordnance item (`SpawnMagazine` bytes 24..32),
@@ -601,6 +658,7 @@ fn cooldown(item: [u8; 8]) -> Duration {
         ITEM_DRONE => "drone",
         ITEM_ARC => "arc",
         ITEM_BURST => "burst",
+        ITEM_LOC => "loc",
         _ => "",
     };
     let secs = weapons().pointer(&format!("/grenade_properties/{name}/cooldown")).and_then(Value::as_f64).unwrap_or(30.0);
@@ -680,7 +738,6 @@ struct Mag {
 /// arms), when it arms, and when it goes off once something set it off.
 struct Mine {
     mag: [u8; 8],
-    owner: [u8; 8],
     /// `SetMagazineState` bytes 0..8, for the used state the server sends.
     head: [u8; 8],
     thrower: SocketAddr,
@@ -802,6 +859,12 @@ pub struct Gear {
     /// Each player's generation (1 once they rejoined into a used slot), kept
     /// by the session: part of their damageable id and handle.
     pub gens: HashMap<SocketAddr, u16>,
+    /// A recording's clock, for replays (live: the real one).
+    replay_now: Option<Instant>,
+    /// Each player's last health record (56 bytes), by handle: native's
+    /// health broadcast always lists every player in the combat area (or the
+    /// match), in handle order, never just the one that changed.
+    health_rows: std::collections::BTreeMap<u32, Vec<u8>>,
     /// What clients claim, checked (see `checks`).
     checks: super::checks::Checks,
     /// Where each player's thrown ordnance is.
@@ -846,9 +909,9 @@ pub struct Gear {
     inside: Vec<SocketAddr>,
     /// When each player last walked out of it.
     left: HashMap<SocketAddr, Instant>,
-    /// Walked out (the client's area-leave event): stations freed at this time
-    /// unless the player walks back in first.
-    leaving: HashMap<SocketAddr, Instant>,
+    /// Walked out (the client's area-leave event): stations freed on the
+    /// client's next `LoadoutNumberNotification`, unless it walks back in first.
+    leaving: HashSet<SocketAddr>,
     /// Clients that sent a combat-area event: their walking out is known from
     /// the leave event, not guessed from a loadout number.
     area_events: HashSet<SocketAddr>,
@@ -940,6 +1003,8 @@ impl Gear {
             teams: HashMap::new(),
             slots: HashMap::new(),
             gens: HashMap::new(),
+            replay_now: None,
+            health_rows: std::collections::BTreeMap::new(),
             checks: super::checks::Checks::default(),
             thrown_at: HashMap::new(),
             thrown_seen: HashMap::new(),
@@ -969,7 +1034,7 @@ impl Gear {
             phased: HashMap::new(),
             inside: Vec::new(),
             left: HashMap::new(),
-            leaving: HashMap::new(),
+            leaving: HashSet::new(),
             area_events: HashSet::new(),
             area_health: HashMap::new(),
             barriers: barriers_of(AREA),
@@ -1131,7 +1196,7 @@ impl Gear {
         for who in late {
             if let Some((_, cool)) = self.owed_refund.remove(&who) {
                 tracing::warn!(%who, "ordnance never recharged: refund overdue, sent by the safety net");
-                ready.push((who, out(To::Sender, COOLDOWN_REFUND, &cool)));
+                ready.push((who, out(To::All, COOLDOWN_REFUND, &cool)));
             }
         }
         let late: Vec<SocketAddr> = self.tac_running.iter().filter(|(_, (t, _))| *t <= now).map(|(a, _)| *a).collect();
@@ -1236,9 +1301,42 @@ impl Gear {
         }) || self.tac_wall_blocked(a, b, skip)
     }
 
+    /// An outgoing message as native sends it: a health broadcast carries
+    /// every player's record (native, every recording: `8 + 56 n` bytes),
+    /// this one's updated.
+    pub fn finish(&mut self, mut o: Out) -> Out {
+        if o.ty == HEALTH_BROADCAST && o.body.len() == 64 {
+            let slot = u32::from_le_bytes(o.body[8..12].try_into().expect("4"));
+            self.health_rows.insert(slot, o.body[8..].to_vec());
+            o.body = self.health_list(arr8(&o.body, 0));
+        }
+        o
+    }
+
+    fn health_list(&self, owner: [u8; 8]) -> Vec<u8> {
+        let mut b = owner.to_vec();
+        for r in self.health_rows.values() {
+            b.extend_from_slice(r);
+        }
+        b
+    }
+
+    /// A player off the health list (out of the combat area, or gone): the
+    /// others' list again, as native sent it at once (lobby, 2026-12-08).
+    fn drop_health_row(&mut self, who: &SocketAddr) -> Option<Out> {
+        let slot = self.slot_of(who);
+        self.health_rows.remove(&slot)?;
+        (!self.health_rows.is_empty()).then(|| out(To::All, HEALTH_BROADCAST, &self.health_list(DAMAGEABLE)))
+    }
+
+    /// Now: the real clock, or a replayed recording's.
+    fn clock(&self) -> Instant {
+        self.replay_now.unwrap_or_else(Instant::now)
+    }
+
     /// Whether PHASE SHIFT is on for this player now.
     fn phased(&self, who: &SocketAddr) -> bool {
-        self.phased.get(who).is_some_and(|t| Instant::now() < *t)
+        self.phased.get(who).is_some_and(|t| self.clock() < *t)
     }
 
     /// PHASE SHIFT's immunities (`ability_properties.wraith`): `dmg_imm`
@@ -1257,13 +1355,14 @@ impl Gear {
     /// A match: native's `SR15StunPlayerMsg` with the gear's stun length.
     /// The lobby: `SR15StunMsg` (`[space][slot | generation << 16]`, the
     /// dummy 0x0c), as native's lobby sent it.
-    fn stun_out(&self, space: &[u8; 8], victim: [u8; 8], player: bool, secs: f32) -> Out {
-        if self.in_match
-            && player
-            && let Some((slot, _)) = id_handle(victim)
-        {
-            let mut b = u32::from(slot).to_le_bytes().to_vec();
-            b.extend_from_slice(&1u32.to_le_bytes());
+    /// A stun from `by`: a player's is `SR15StunPlayerMsg [victim handle]
+    /// [stunner handle][secs][0]` in matches and the social lobby alike
+    /// (native lobby 2026-12-08: STUN FIELD and ARC MINE both); anything
+    /// else's `SR15StunMsg [space][0x0c]`.
+    fn stun_out(&self, space: &[u8; 8], victim: [u8; 8], player: bool, secs: f32, by: SocketAddr) -> Out {
+        if player && let Some((slot, g)) = id_handle(victim) {
+            let mut b = ((u32::from(g) << 16) | u32::from(slot)).to_le_bytes().to_vec();
+            b.extend_from_slice(&player_handle(&self.bodies, &self.slots, &self.gens, &by).to_le_bytes());
             b.extend_from_slice(&secs.to_le_bytes());
             b.extend_from_slice(&0u32.to_le_bytes());
             return out(To::All, STUN_PLAYER_MSG, &b);
@@ -1280,7 +1379,7 @@ impl Gear {
     /// Alive and not still on their way out of a respawn (`SPAWN_MOVED`):
     /// what claims objectives and can be hurt.
     pub fn present(&self, who: SocketAddr) -> bool {
-        self.alive(who) && !self.spawning(who, Instant::now())
+        self.alive(who) && !self.spawning(who, self.clock())
     }
 
     fn spawning(&self, who: SocketAddr, now: Instant) -> bool {
@@ -1374,6 +1473,8 @@ impl Gear {
         self.checks.forget(who);
         self.heat.remove(&who);
         self.bubbles.remove(&who);
+        let slot = self.slot_of(&who);
+        self.health_rows.remove(&slot);
         let outs = match self.station_slot(&who) {
             // Native (Dyson server recording): a player leaving a match gets
             // the same, from the server, at once.
@@ -1501,10 +1602,11 @@ impl Gear {
             }
         }
         // The lobby's training dummies (none in a match).
-        for (p, code) in DUMMIES.iter().filter(|_| !self.in_match) {
-            let d = dist(at, *p);
-            if d <= radius + DUMMY_RADIUS && !self.blocked_in(at, *p, through_walls) {
-                v.push((NO_PLAYER, *p, d, None, *code));
+        // Each is hit at its nearest part; the distance is to the part's surface.
+        for (parts, code) in DUMMIES.iter().filter(|_| !self.in_match) {
+            let Some((p, d)) = parts.iter().map(|p| (*p, dist(at, *p))).min_by(|a, b| a.1.total_cmp(&b.1)) else { continue };
+            if d <= radius + DUMMY_PART_RADIUS && !self.blocked_in(at, p, through_walls) {
+                v.push((NO_PLAYER, p, (d - DUMMY_PART_RADIUS).max(0.0), None, *code));
             }
         }
         // A match's war room dummies.
@@ -1796,7 +1898,7 @@ impl Gear {
             self.area_health.insert(target(b), b.max);
             v.push((anyone, self.deal_in(b.space, target(b), b.max)));
         }
-        let echo = Instant::now() + RESPAWN_ECHO_AFTER;
+        let echo = self.clock() + RESPAWN_ECHO_AFTER;
         for b in &all {
             self.later.push((echo, anyone, out(To::All, COMPONENT_EVENT, &barrier_event(b.handle))));
         }
@@ -1885,9 +1987,9 @@ impl Gear {
         if let Some(b) = known {
             let ev = barrier_event(b.handle);
             let zero = self.deal_in(space, target, 0.0);
-            self.later.push((now + BREAK_EVENT_AFTER, from, out(To::All, COMPONENT_EVENT, &ev)));
-            self.later.push((now + BREAK_EVENT_AFTER, from, zero));
-            self.later.push((now + BREAK_ECHO_AFTER, from, out(To::All, COMPONENT_EVENT, &ev)));
+            self.later.push((now + break_event_after(), from, out(To::All, COMPONENT_EVENT, &ev)));
+            self.later.push((now + break_event_after(), from, zero));
+            self.later.push((now + break_echo_after(), from, out(To::All, COMPONENT_EVENT, &ev)));
             if b.respawn > 0.0 {
                 self.respawns.push((now + Duration::from_secs_f32(b.respawn), target, b));
             }
@@ -2007,7 +2109,7 @@ impl Gear {
         let body = [w.space, actor].concat();
         self.later.retain(|(_, _, o)| !(o.ty == ACTOR_DESTROY && o.body == body));
         self.walls.remove(&actor);
-        self.later.push((now + BREAK_EVENT_AFTER, from, out(To::All, ACTOR_DESTROY, &body)));
+        self.later.push((now + break_event_after(), from, out(To::All, ACTOR_DESTROY, &body)));
         v
     }
 
@@ -2024,7 +2126,7 @@ impl Gear {
         if self.immune(&who, if blast { "exp_imm" } else { "dmg_imm" }) {
             return Vec::new();
         }
-        let now = Instant::now();
+        let now = self.clock();
         if self.spawning(who, now) {
             return Vec::new();
         }
@@ -2048,7 +2150,7 @@ impl Gear {
         if life.core <= 0.0 {
             life.health = 0.0;
             life.dead = true;
-            life.died_at = Some(Instant::now());
+            life.died_at = Some(now);
             info!(victim = %who, victim_slot = format_args!("{slot:#x}"), killer = ?by, killer_slot = format_args!("{killer:#x}"), cause = %hex8(cause), "player killed");
             // Shots pass their body part as the kind (explosions 4, ordnance 2).
             self.credits.push(Credit::Kill { by: by.filter(|a| *a != who), victim: who, head: kind == PART_HEAD && by.is_some() });
@@ -2093,23 +2195,24 @@ impl Gear {
         self.tac_running.remove(&from);
         let slot = self.slot_of(&from);
         if let Some(owner) = self.bubble_owner.get(&from) {
-            v.push(out(To::Sender, HEALTH_BROADCAST, &health_body(*owner, slot, &life, true)));
+            // Native: to everyone (lobby, 2026-12-08), the newcomer's row added.
+            v.push(out(To::All, HEALTH_BROADCAST, &health_body(*owner, slot, &life, true)));
             for p in self.bubbles.get(&from).into_iter().flatten() {
-                v.push(out(To::Sender, HEAL_BUBBLE_PARAMS, p));
+                v.push(out(To::All, HEAL_BUBBLE_PARAMS, p));
             }
         }
         v
     }
 
     /// The client's combat-area trigger events (`SR15NetComponentEvent`, module
-    /// `c4b6bab2ee99ea6a`). Native (lobby recordings 2026-11-15/16): entering
-    /// sends `c06471ffde095d63`, and native answers it with the full health
-    /// broadcast and the player's heal bubble params; leaving sends
-    /// `c16471ffde095d63`, and native frees the gear stations 3.3-4.7 s later.
-    /// Older clients also sent `LoadoutNumberNotification` + `SetOwner`
-    /// around these, newer ones did not: a player who walked out stayed in
-    /// combat mode (stun, block and gear outside the brawler room).
-    pub fn area_event(&mut self, from: SocketAddr, sym: u64, now: Instant) -> Vec<Out> {
+    /// `c4b6bab2ee99ea6a`). Native (lobby recordings 2026-11-16, 2026-12-08):
+    /// entering sends `c06471ffde095d63`, and native answers it with the full
+    /// health broadcast and the player's heal bubble params; leaving sends
+    /// `c16471ffde095d63`, and native frees the gear stations ~50 ms after the
+    /// client's next `LoadoutNumberNotification` (26 s later in 2026-12-08;
+    /// never when no notification followed). Notifications while the last
+    /// event was an enter free nothing (a team change, loadout edits).
+    pub fn area_event(&mut self, from: SocketAddr, sym: u64, _now: Instant) -> Vec<Out> {
         if matches!(sym, AREA_ENTER_EVENT | AREA_LEAVE_EVENT) {
             self.area_events.insert(from);
         }
@@ -2120,8 +2223,8 @@ impl Gear {
             }
             AREA_LEAVE_EVENT => {
                 if self.inside.contains(&from) {
-                    info!(%from, "combat area leave event: stations freed in {LEAVE_DELAY:?}");
-                    self.leaving.insert(from, now + LEAVE_DELAY);
+                    info!(%from, "combat area leave event: stations freed on the next loadout number");
+                    self.leaving.insert(from);
                 }
                 Vec::new()
             }
@@ -2129,9 +2232,11 @@ impl Gear {
         }
     }
 
-    /// Whether this client reports the combat-area edge itself.
-    pub fn sends_area_events(&self, who: SocketAddr) -> bool {
-        self.area_events.contains(&who)
+    /// The client's `LoadoutNumberNotification` (social lobby): native's
+    /// walk-out point. Frees the stations after a leave event, or always for
+    /// clients that never send the area events.
+    pub fn loadout_number(&mut self, from: SocketAddr) -> Vec<Out> {
+        if self.leaving.remove(&from) || !self.area_events.contains(&from) { self.left_area(from) } else { Vec::new() }
     }
 
     /// A player walked out of the combat area (the client then sends its loadout
@@ -2144,14 +2249,16 @@ impl Gear {
         }
         self.inside.retain(|a| *a != from);
         self.leaving.remove(&from);
-        self.left.insert(from, Instant::now());
+        self.left.insert(from, self.clock());
         self.drains.retain(|d| d.who != from);
         let Some(slot) = self.station_slot(&from) else {
             info!(%from, "combat area left: slot unknown, no gear stations freed");
             return Vec::new();
         };
         info!(%from, slot, still_inside = self.inside.len(), "combat area left: gear stations freed");
-        self.free_stations(slot)
+        let mut v: Vec<Out> = self.drop_health_row(&from).into_iter().collect();
+        v.extend(self.free_stations(slot));
+        v
     }
 
     /// `SetBits fcffffff` at a player's bit of every station set (index
@@ -2276,9 +2383,11 @@ impl Gear {
                 life.core = FULL_CORE;
                 life.dead = false;
                 life.died_at = None;
-                life.hurt = None;
+                // Native: the respawn broadcast keeps the killing hit's record.
+                life.lost_at = None;
+                life.regen_at = None;
                 let life = *life;
-                self.mark_respawned(from, Instant::now());
+                self.mark_respawned(from, self.clock());
                 info!(%from, "player respawned");
                 let slot = d.get(8..12).map_or(self.slot_of(&from), |b| u32::from_le_bytes(b.try_into().expect("4")));
                 vec![out(To::All, ty, d), out(To::All, HEALTH_BROADCAST, &health_body(arr8(d, 0), slot, &life, false))]
@@ -2291,7 +2400,8 @@ impl Gear {
                 vec![out(To::Others, ty, d)]
             }
             // Native answers each cooldown with two.
-            ABILITY_COOLDOWN => vec![out(To::All, ty, d), out(To::Sender, ty, d)],
+            // Native sends it to everyone twice (lobby, 2026-12-08).
+            ABILITY_COOLDOWN => vec![out(To::All, ty, d), out(To::All, ty, d)],
             HEAL_BUBBLE_PARAMS if d.len() == 56 => {
                 let mine = self.bubbles.entry(from).or_default();
                 match mine.iter_mut().find(|p| p[8..16] == d[8..16]) {
@@ -2299,7 +2409,9 @@ impl Gear {
                     None => mine.push(d.to_vec()),
                 }
                 self.bubble_owner.insert(from, arr8(d, 0));
-                vec![out(To::All, ty, d)]
+                // Native relays a client's to the others only (lobby,
+                // 2026-12-08); its own, at area entry, go to everyone.
+                vec![out(To::Others, ty, d)]
             }
             // `[slot u32][on u32]`, for every tac mod: PHASE SHIFT's user is
             // phased from on to off (or its duration, if off never comes).
@@ -2313,7 +2425,8 @@ impl Gear {
                 }
                 vec![out(To::All, ty, d)]
             }
-            ABILITY_ACTIVATE | HEAL_BUBBLE_PARAMS => vec![out(To::All, ty, d)],
+            ABILITY_ACTIVATE => vec![out(To::All, ty, d)],
+            HEAL_BUBBLE_PARAMS => vec![out(To::Others, ty, d)],
             // `[gun 8][direction 12][hit point 12][target 8][target space u32]
             // [damage f32][body part u8 + pad][shooter 8]`: the target is what
             // the shooter's client hit (native `NetBulletCollisionCB` damages
@@ -2336,10 +2449,10 @@ impl Gear {
                 // In a match native marks nothing itself: the shooter's client does.
                 let mark = !self.in_match;
                 if d[40..44] == BODY_OBJECT {
+                    // Native (every lobby recording): no marker for a shot
+                    // on a player; markers are only for the dummies.
                     let shot = self.player_by_id(target).filter(|a| *a != from);
-                    // No marker on a PHASE SHIFT user: the shot does nothing.
-                    let through = shot.is_some_and(|a| self.immune(&a, "dmg_imm"));
-                    let mut v = if mark && !through { vec![out(To::Sender, TRACKED_DAMAGE, &marker)] } else { Vec::new() };
+                    let mut v = Vec::new();
                     if let Some(victim) = shot
                         && !self.check_hit_position(from, victim, at, u64::from_le_bytes(arr8(d, 0)))
                     {
@@ -2473,11 +2586,24 @@ impl Gear {
                     let own = who == Some(from);
                     let base = match who {
                         Some(a) if !comet => self.part_damage(a, at, &*damage, table).0,
+                        // A dummy part in a COMET blast's radius takes its
+                        // whole splash, 21 at the shot's full 60 and in step
+                        // with the shot's damage (native: 10.5 off a 30, 10.913
+                        // off a 31.18, at 0.41-0.59 m); one only grazed, the
+                        // least (1 at 0.81 m).
+                        None if comet => {
+                            let shot_damage = shot.map_or(wp("scout", "projectile_damage_min", 30.0), |(_, p)| p);
+                            if dd + DUMMY_PART_RADIUS <= radius {
+                                wp("scout_aoe", "max_charge_explosion_damage", 21.0) * shot_damage / wp("scout", "projectile_damage_max", 60.0).max(0.01)
+                            } else {
+                                wp("scout_aoe", "min_explosion_damage", 1.0)
+                            }
+                        }
                         _ => damage(dd),
                     };
                     let amount = base * if own { own_scale } else { 1.0 };
-                    // Native marks hits on others; a self-hit only costs health.
-                    if !own {
+                    // Native marks only the dummies' hits, never a player's.
+                    if who.is_none() {
                         v.push(out(To::Sender, TRACKED_DAMAGE, &marker(&space, mark, amount, pos, code)));
                     }
                     if let Some(a) = who {
@@ -2491,22 +2617,36 @@ impl Gear {
                 let at_spawn = self.thrown_at.get(&from).copied();
                 self.spawned_at.insert(from, now);
                 self.mags.insert(arr8(d, 32), Mag { owner: arr8(d, 0), item: arr8(d, 24), thrower: from, ending: false, at_spawn });
-                vec![out(To::Others, ty, d)]
+                let mut v = vec![out(To::Others, ty, d)];
+                // ARC MINE (native lobby 2026-12-08): its cooldown starts as
+                // it is taken out, 25 ms after the spawn, and is refunded
+                // `cooldown` later; going off sends none.
+                if arr8(d, 24) == ITEM_ARC {
+                    let cool = [arr8(d, 0), COOLDOWN_TAIL].concat();
+                    v.push(out(To::All, COOLDOWN_ACTIVE, &cool));
+                    self.later.push((now + cooldown(ITEM_ARC), from, out(To::All, COOLDOWN_REFUND, &cool)));
+                }
+                v
             }
             MAGAZINE_STATE if d.len() == 24 => {
                 let (id, state) = (arr8(d, 8), arr8(d, 16));
                 info!(%from, mag = %hex8(id), state = %hex8(state), known = self.mags.contains_key(&id), "ordnance state");
                 let mut v = vec![out(To::Others, ty, d)];
-                // ARC MINE: let go of, it sticks and arms; picked back up or
-                // used up (shot, or the client's own say), it is gone.
-                if state == MAG_RELEASED
+                // ARC MINE: stuck (its client's thrown state), it arms and
+                // native says so (`MAG_ARMED`, 3.26 s later); picked back up
+                // or used up (shot, or the client's own say), it is gone.
+                if state == MAG_THROWN
                     && let Some(m) = self.mags.get(&id).filter(|m| !m.ending && m.item == ITEM_ARC)
                 {
-                    let armed_at = now + Duration::from_secs_f32(arc_setting("arming_length", 3.5).max(0.0));
-                    let mine = Mine { mag: id, owner: m.owner, head: arr8(d, 0), thrower: m.thrower, at: None, armed_at, fire_at: None, shot_at: None };
+                    let armed_at = now + Duration::from_secs_f32((arc_setting("arming_length", 3.5) - ARC_ARM_LEAD).max(0.0));
+                    let mine = Mine { mag: id, head: arr8(d, 0), thrower: m.thrower, at: None, armed_at, fire_at: None, shot_at: None };
+                    let armed = [arr8(d, 0).as_slice(), &id, &MAG_ARMED].concat();
+                    self.later.retain(|(_, _, o)| !(o.ty == MAGAZINE_STATE && o.body == armed));
+                    self.later.push((armed_at, from, out(To::All, MAGAZINE_STATE, &armed)));
                     self.mines.retain(|x| x.mag != id);
                     self.mines.push(mine);
                     info!(%from, mag = %hex8(id), "ARC MINE placed");
+                    return v;
                 } else if state == MAG_HELD || state == MAG_USED {
                     self.mines.retain(|x| x.mag != id);
                 }
@@ -2515,6 +2655,10 @@ impl Gear {
                     && let Some(at) = self.thrown_at.get(&thrower).copied()
                 {
                     if item == ITEM_DET {
+                        // Native sends the blast on its next frame (9-30 ms
+                        // after the client's word, server recordings).
+                        let blast_at = now + frame_dt();
+                        let mut blast = Vec::new();
                         // Reach: grenade_properties.det.radius (native hit only
                         // what was within about 0.4 m; 3 m caught bystanders).
                         // One blast event, at the nearest victim: one per victim
@@ -2525,7 +2669,7 @@ impl Gear {
                         // the DET's last position report, how old it is, and
                         // whether it came after the DET was spawned (else the
                         // position is an earlier throw's).
-                        let nearest = DUMMIES.iter().filter(|_| !self.in_match).map(|(p, _)| dist(at, *p)).fold(f32::INFINITY, f32::min);
+                        let nearest = DUMMIES.iter().filter(|_| !self.in_match).flat_map(|(ps, _)| ps.iter()).map(|p| dist(at, *p)).fold(f32::INFINITY, f32::min);
                         info!(
                             %thrower,
                             age_ms = self.thrown_seen.get(&thrower).map(|t| now.saturating_duration_since(*t).as_millis()),
@@ -2555,20 +2699,21 @@ impl Gear {
                         // Barriers: native's dets broke Dyson's 101s outright
                         // (65 x 2.15) and left one 2 m off at 4 (97 taken).
                         let walls = self.splash_barriers(thrower, EX_DET, id, at, radius.max(DET_BARRIER_REACH), "det", &det_barrier_falloff, now);
-                        v.extend(self.blast_mines(thrower, at, radius.max(DET_BARRIER_REACH), &det_barrier_falloff, now));
+                        blast.extend(self.blast_mines(thrower, at, radius.max(DET_BARRIER_REACH), &det_barrier_falloff, now));
                         if !walls.is_empty() && hits.is_empty() {
                             o.retain(|x| x.ty != EXPLOSION_NOTHING_HIT);
                         }
-                        v.extend(o);
-                        v.extend(walls);
+                        blast.extend(o);
+                        blast.extend(walls);
                         for (_, pos, _, who, code) in hits {
-                            if who != Some(thrower) {
-                                self.later.push((now, thrower, out(To::Sender, TRACKED_DAMAGE, &marker(&space, ITEM_DET, DET_DAMAGE, pos, code))));
+                            if who.is_none() {
+                                blast.push(out(To::Sender, TRACKED_DAMAGE, &marker(&space, ITEM_DET, DET_DAMAGE, pos, code)));
                             }
                             if let Some(a) = who {
-                                v.extend(self.hurt(a, DET_DAMAGE, HURT_ORDNANCE, pos, ITEM_DET, Some(thrower)));
+                                blast.extend(self.hurt(a, DET_DAMAGE, HURT_ORDNANCE, pos, ITEM_DET, Some(thrower)));
                             }
                         }
+                        self.later.extend(blast.into_iter().map(|o| (blast_at, thrower, o)));
                     } else if item == ITEM_STUN || item == ITEM_DOT {
                         let dot = item == ITEM_DOT;
                         let g = |k: &str, def: f64| {
@@ -2580,20 +2725,41 @@ impl Gear {
                         self.fields.push(Field { kind, mag: id, at, thrower, until: now + lifetime(item), next: now, every, radius, start: now, hit: Vec::new(), moved: now, tracked: false });
                     }
                 }
+                // INSTANT REPAIR popping: heal where it is now (after any
+                // bounce), then native's used state and cooldown follow.
+                if state == MAG_THROWN
+                    && let Some(m) = self.mags.get_mut(&id).filter(|m| !m.ending && m.item == ITEM_BURST)
+                {
+                    m.ending = true;
+                    let (owner, thrower, item) = (m.owner, m.thrower, m.item);
+                    let own = self.thrown_at.get(&thrower).copied().filter(|p| self.mags.get(&id).is_none_or(|m| m.at_spawn != Some(*p)));
+                    if let Some(at) = own.or_else(|| self.bodies.get(&thrower).map(|b| b.1)) {
+                        v.extend(self.burst_heal(thrower, at));
+                    }
+                    let used = now + BURST_USED_AFTER;
+                    let mut b = d[..16].to_vec();
+                    b.extend_from_slice(&MAG_USED);
+                    let cool = [owner, COOLDOWN_TAIL].concat();
+                    self.later.push((used, from, out(To::All, MAGAZINE_STATE, &b)));
+                    self.later.push((used, thrower, out(To::All, COOLDOWN_ACTIVE, &cool)));
+                    self.later.push((used + cooldown(item), thrower, out(To::All, COOLDOWN_REFUND, &cool)));
+                    self.later.push((used + DESTROY_AFTER, from, out(To::All, DESTROY_MAGAZINE, &id)));
+                    return v;
+                }
                 if let Some(m) = self.mags.get_mut(&id).filter(|m| !m.ending) {
-                    // INSTANT REPAIR thrown (not just let go of) still pops on
-                    // its client's own used state ~1 s later. Ended here, that
-                    // used state was ignored and nobody was ever healed.
-                    if state == MAG_THROWN && m.item != ITEM_BURST {
+                    // A TRANSLOCATOR's client says used itself (~1 s after
+                    // it lands): its cooldown follows that, not a timer.
+                    if state == MAG_THROWN && m.item != ITEM_LOC {
                         m.ending = true;
-                        let used = now + lifetime(m.item);
+                        // A det's used state: native, 110 ms after its blast.
+                        let used = now + if m.item == ITEM_DET { frame_dt() + DET_USED_AFTER } else { lifetime(m.item) };
                         let mut b = d[..16].to_vec();
                         b.extend_from_slice(&MAG_USED);
                         let cool = [m.owner, COOLDOWN_TAIL].concat();
                         info!(mag = %hex8(id), "ordnance used: cooldown follows");
                         self.later.push((used, from, out(To::All, MAGAZINE_STATE, &b)));
-                        self.later.push((used, m.thrower, out(To::Sender, COOLDOWN_ACTIVE, &cool)));
-                        self.later.push((used + cooldown(m.item), m.thrower, out(To::Sender, COOLDOWN_REFUND, &cool)));
+                        self.later.push((used, m.thrower, out(To::All, COOLDOWN_ACTIVE, &cool)));
+                        self.later.push((used + cooldown(m.item), m.thrower, out(To::All, COOLDOWN_REFUND, &cool)));
                         self.later.push((used + DESTROY_AFTER, from, out(To::All, DESTROY_MAGAZINE, &id)));
                     } else if state == MAG_USED {
                         m.ending = true;
@@ -2611,8 +2777,13 @@ impl Gear {
                             }
                         }
                         let Some(m) = self.mags.get(&id) else { return v };
-                        v.push(out(To::Sender, COOLDOWN_ACTIVE, &[m.owner, COOLDOWN_TAIL].concat()));
-                        self.later.push((now + cooldown(m.item), m.thrower, out(To::Sender, COOLDOWN_REFUND, &[m.owner, COOLDOWN_TAIL].concat())));
+                        // ARC MINE: its cooldown ran from its spawn.
+                        if m.item == ITEM_ARC {
+                            self.later.push((now + DESTROY_AFTER, from, out(To::All, DESTROY_MAGAZINE, &id)));
+                            return v;
+                        }
+                        v.push(out(To::All, COOLDOWN_ACTIVE, &[m.owner, COOLDOWN_TAIL].concat()));
+                        self.later.push((now + cooldown(m.item), m.thrower, out(To::All, COOLDOWN_REFUND, &[m.owner, COOLDOWN_TAIL].concat())));
                         self.later.push((now + DESTROY_AFTER, from, out(To::All, DESTROY_MAGAZINE, &id)));
                     }
                 }
@@ -2636,7 +2807,7 @@ impl Gear {
             .collect();
         let mut v = Vec::new();
         for a in near {
-            if let Some(o) = self.give_health(a, amount, thrower) {
+            if let Some(o) = self.give_health_as(a, amount, thrower, true) {
                 let slot = self.slot_of(&a);
                 let owner = self.bubble_owner.get(&a).copied().unwrap_or(DAMAGEABLE);
                 v.push(out(To::All, SHIELD_REPAIRED, &[owner.as_slice(), &slot.to_le_bytes(), &[0; 4]].concat()));
@@ -2652,6 +2823,12 @@ impl Gear {
     /// Health back for `who` (never past full), credited to `by`: the
     /// broadcast, or None when there was nothing to give.
     fn give_health(&mut self, who: SocketAddr, amount: f32, by: SocketAddr) -> Option<Out> {
+        self.give_health_as(who, amount, by, false)
+    }
+
+    /// `keep_hit`: native's INSTANT REPAIR broadcast keeps the last hit as it
+    /// was (kind, place, cause) and leaves the regen timer alone.
+    fn give_health_as(&mut self, who: SocketAddr, amount: f32, by: SocketAddr, keep_hit: bool) -> Option<Out> {
         let slot = self.slot_of(&who);
         let owner = self.bubble_owner.get(&who).copied().unwrap_or(DAMAGEABLE);
         // No life yet: never hurt, so at full health.
@@ -2668,6 +2845,15 @@ impl Gear {
         }
         life.core += to_core;
         life.health += to_shield;
+        if keep_hit {
+            if life.full() {
+                life.lost_at = None;
+                life.regen_at = None;
+            }
+            let b = health_body(owner, slot, life, false);
+            self.credits.push(Credit::Heal { by, amount: got });
+            return Some(out(To::All, HEALTH_BROADCAST, &b));
+        }
         if life.full() {
             life.lost_at = None;
         }
@@ -2767,17 +2953,17 @@ impl Gear {
             for (victim, pos, _, _, _) in hits {
                 self.credits.push(Credit::Stun { by: n.thrower });
                 ready.push((n.thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, EX_STUN, pos, victim, n.actor))));
-                ready.push((n.thrower, self.stun_out(&space, victim, true, point_setting("stun_duration", 1.25))));
+                ready.push((n.thrower, self.stun_out(&space, victim, true, point_setting("stun_duration", 1.25), n.thrower)));
             }
         }
     }
 
-    /// ARC MINEs (`grenade_properties.arc`): `arming_length` after it is let
-    /// go of, an enemy within `detect_radius` sets it off `detect_delay_length`
-    /// later; it then stuns every enemy within `radius` (as a STUN FIELD's
-    /// stun does) and sets off the same team's other armed mines within
-    /// `chain_radius` `chain_delay` later. Then it is used up: native's used
-    /// state, cooldown and destroy, as for the other ordnance.
+    /// ARC MINEs (`grenade_properties.arc`): armed once stuck (see
+    /// `ARC_ARM_LEAD`), an enemy within `detect_radius` sets it off
+    /// `detect_delay_length` later; it then stuns every enemy within `radius`
+    /// (as a STUN FIELD's stun does) and sets off the same team's other armed
+    /// mines within `chain_radius` `chain_delay` later. Native sends nothing
+    /// more: the clients say used, and the destroy follows that.
     fn arc_mines(&mut self, now: Instant, ready: &mut Vec<(SocketAddr, Out)>) {
         if self.mines.is_empty() {
             return;
@@ -2811,15 +2997,15 @@ impl Gear {
         for i in shot {
             let m = &self.mines[i];
             info!(mag = %hex8(m.mag), "ARC MINE shot down (server)");
-            let (mag, owner, head, thrower) = (m.mag, m.owner, m.head, m.thrower);
-            self.use_up(mag, owner, head, thrower, now, ready);
+            let (mag, head, thrower) = (m.mag, m.head, m.thrower);
+            self.use_up(mag, head, thrower, now, ready);
             gone.push(mag);
         }
         let firing: Vec<usize> = (0..self.mines.len()).filter(|&i| !gone.contains(&self.mines[i].mag) && self.mines[i].fire_at.is_some_and(|t| t <= now)).collect();
         for i in firing {
             let m = &self.mines[i];
             let hits = enemy_near(self, m, radius);
-            let (mag, owner, head, thrower, at) = (m.mag, m.owner, m.head, m.thrower, m.at);
+            let (mag, thrower, at) = (m.mag, m.thrower, m.at);
             info!(mag = %hex8(mag), stunned = hits.len(), "ARC MINE went off");
             if hits.is_empty() {
                 ready.push((thrower, out(To::All, EXPLOSION_NOTHING_HIT, &[space.as_slice(), &EX_ARC, &mag].concat())));
@@ -2827,7 +3013,7 @@ impl Gear {
             for (victim, pos, _, _, _) in hits {
                 self.credits.push(Credit::Stun { by: thrower });
                 ready.push((thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, EX_ARC, pos, victim, mag))));
-                ready.push((thrower, self.stun_out(&space, victim, true, arc_setting("stun_length", 2.0))));
+                ready.push((thrower, self.stun_out(&space, victim, true, arc_setting("stun_length", 2.0), thrower)));
             }
             // The chain: the same team's armed mines nearby.
             let team = self.teams.get(&thrower).copied().filter(|t| *t < 2);
@@ -2838,7 +3024,8 @@ impl Gear {
                     o.fire_at = Some(now + chain_delay);
                 }
             }
-            self.use_up(mag, owner, head, thrower, now, ready);
+            // Native: nothing more from the server; the clients say used
+            // and the destroy follows that.
             gone.push(mag);
         }
         self.mines.retain(|m| !gone.contains(&m.mag));
@@ -2910,20 +3097,17 @@ impl Gear {
         self.drone_rays.retain(|(d, _), _| *d != mag);
         info!(mag = %hex8(mag), thrower = %m.thrower, "DRONE shot down: destroyed");
         let used = [self.space.as_slice(), &mag, &MAG_USED].concat();
-        self.later.push((now + cooldown(m.item), m.thrower, out(To::Sender, COOLDOWN_REFUND, &cool)));
+        self.later.push((now + cooldown(m.item), m.thrower, out(To::All, COOLDOWN_REFUND, &cool)));
         self.later.push((now + DRONE_DOWN_DESTROY, m.thrower, out(To::All, DESTROY_MAGAZINE, &mag)));
-        self.later.push((now, m.thrower, out(To::Sender, COOLDOWN_ACTIVE, &cool)));
+        self.later.push((now, m.thrower, out(To::All, COOLDOWN_ACTIVE, &cool)));
         vec![out(To::All, MAGAZINE_STATE, &used)]
     }
 
     /// An ARC MINE the server used up, as the other ordnance: the used state
     /// to everyone, the thrower's cooldown (and refund), then destroyed.
-    fn use_up(&mut self, mag: [u8; 8], owner: [u8; 8], head: [u8; 8], thrower: SocketAddr, now: Instant, ready: &mut Vec<(SocketAddr, Out)>) {
+    fn use_up(&mut self, mag: [u8; 8], head: [u8; 8], thrower: SocketAddr, now: Instant, ready: &mut Vec<(SocketAddr, Out)>) {
         let used = [head.as_slice(), &mag, &MAG_USED].concat();
-        let cool = [owner, COOLDOWN_TAIL].concat();
         ready.push((thrower, out(To::All, MAGAZINE_STATE, &used)));
-        ready.push((thrower, out(To::Sender, COOLDOWN_ACTIVE, &cool)));
-        self.later.push((now + cooldown(ITEM_ARC), thrower, out(To::Sender, COOLDOWN_REFUND, &cool)));
         self.later.push((now + DESTROY_AFTER, thrower, out(To::All, DESTROY_MAGAZINE, &mag)));
         if let Some(x) = self.mags.get_mut(&mag) {
             x.ending = true;
@@ -3053,10 +3237,9 @@ impl Gear {
             self.stock_only.iter().map(|(t, _)| *t).min(),
             self.respawns.iter().map(|(t, _, _)| *t).min(),
             self.pillars_up.iter().map(|(t, _, _)| *t).min(),
-            self.leaving.values().copied().min(),
             self.owed_refund.values().map(|(t, _)| *t).min(),
             self.tac_running.values().map(|(t, _)| *t).min(),
-            stepping.then(|| now + GEAR_POLL),
+            stepping.then(|| now + GEAR_POLL.min(frame_dt())),
         ];
         timers.into_iter().flatten().min()
     }
@@ -3066,12 +3249,6 @@ impl Gear {
         self.cool_guns(now);
         let space = self.space;
         let mut ready = Vec::new();
-        let gone: Vec<SocketAddr> = self.leaving.iter().filter(|(_, t)| **t <= now).map(|(a, _)| *a).collect();
-        for a in gone {
-            for o in self.left_area(a) {
-                ready.push((a, o));
-            }
-        }
         if !self.drains.is_empty() {
             let w = weapons();
             let lethal = w.pointer("/ability_properties/buff/self_damage_lethal").and_then(Value::as_bool).unwrap_or(false);
@@ -3109,7 +3286,7 @@ impl Gear {
             let owner = self.bubble_owner.get(&who).copied().unwrap_or(DAMAGEABLE);
             let at = self.bodies.get(&who).map(|b| b.1);
             if let Some(life) = self.lives.get_mut(&who) {
-                *life = Life { respawned: Some((now, at)), ..Life::default() };
+                *life = Life { respawned: Some((now, at)), hurt: life.hurt, ..Life::default() };
                 info!(%who, "dead player brought back by the server");
                 if self.in_match {
                     let b = [DAMAGEABLE.as_slice(), &slot.to_le_bytes(), &[0; 4]].concat();
@@ -3126,25 +3303,36 @@ impl Gear {
             // took no regen broadcast for generation 0, so its health never
             // came back on screen until the next hit's broadcast showed it.
             let slot = player_handle(&self.bodies, &self.slots, &self.gens, who);
-            if life.dead || life.full() || draining.contains(who) || now < lost + REGEN_DELAY {
-                continue;
-            }
-            let since = life.regen_at.unwrap_or(lost + REGEN_DELAY);
-            if life.regen_at.is_some() && now < since + REGEN_STEP {
+            if life.dead || (life.full() && life.regen_at.is_none()) || draining.contains(who) || now < lost + REGEN_DELAY {
                 continue;
             }
             let owner = self.bubble_owner.get(who).copied().unwrap_or(DAMAGEABLE);
-            let gain = REGEN_PER_SEC * now.saturating_duration_since(since).as_secs_f32().max(REGEN_STEP.as_secs_f32());
+            // Native: after the tick that reached full, the last hit's own
+            // record at full ends it.
+            if life.full() {
+                if now < life.regen_at.unwrap_or(now) + frame_dt().mul_f32(0.5) {
+                    continue;
+                }
+                life.lost_at = None;
+                life.regen_at = None;
+                ready.push((*who, out(To::All, HEALTH_BROADCAST, &health_body(owner, slot, life, false))));
+                continue;
+            }
+            let since = life.regen_at.unwrap_or(lost + REGEN_DELAY);
+            // Native: a fixed +FULL/180 each frame (0.62 at 120 Hz). Frames
+            // missed (a late wake) are made up in one broadcast; the frame
+            // phase stays where the regeneration started.
+            let dt = frame_dt();
+            if life.regen_at.is_some() && now < since + dt.mul_f32(0.5) {
+                continue;
+            }
+            let frames = if life.regen_at.is_some() { (now.saturating_duration_since(since).as_secs_f64() / dt.as_secs_f64()).round().max(1.0) as u32 } else { 1 };
+            let gain = REGEN_PER_SEC * dt.as_secs_f32() * frames as f32;
             // Native: the health under the shield fills alongside the shield.
             life.core = (life.core + gain).min(FULL_CORE);
             life.health = (life.health + gain).min(FULL_HEALTH);
-            life.regen_at = Some(now);
-            let full = life.full();
-            life.hurt = None;
-            if full {
-                life.lost_at = None;
-            }
-            let b = regen_body(owner, slot, life);
+            life.regen_at = Some(if life.regen_at.is_some() { since + dt * frames } else { now });
+            let b = regen_tick_body(owner, slot, life);
             ready.push((*who, out(To::All, HEALTH_BROADCAST, &b)));
         }
         self.repair(now, &mut ready);
@@ -3178,14 +3366,18 @@ impl Gear {
                 // A DOT FIELD reaches exactly its radius (to the body's line, no
                 // body width added: the field players are shown is that size).
                 // A STUN FIELD grows to its full size (`stun_reach`), measured the same way.
-                let reach = if f.kind == EX_DOT { (f.radius - BODY_RADIUS).max(0.0) } else { (stun_reach(f.next.saturating_duration_since(f.start)) - BODY_RADIUS).max(0.0) };
+                let grown = stun_reach(f.next.saturating_duration_since(f.start));
+                let reach = if f.kind == EX_DOT { (f.radius - BODY_RADIUS).max(0.0) } else { (grown + STUN_BODY_PAD - BODY_RADIUS).max(0.0) };
                 // The DOT FIELD reaches through walls; a STUN FIELD does not.
-                let hits = self.victims_in(f.at, reach, Some(f.thrower), f.kind == EX_DOT);
+                let mut hits = self.victims_in(f.at, reach, Some(f.thrower), f.kind == EX_DOT);
+                if f.kind != EX_DOT {
+                    hits.retain(|h| h.3.is_some() || dist(f.at, h.1) <= grown - STUN_DUMMY_SLACK);
+                }
                 if f.kind == EX_DOT {
                     let tick = weapons().pointer("/grenade_properties/dot/damage_per_tick").and_then(Value::as_f64).unwrap_or(4.0) as f32;
                     for (victim, pos, _, who, code) in &hits {
                         ready.push((f.thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, f.kind, *pos, *victim, f.mag))));
-                        if *who != Some(f.thrower) {
+                        if who.is_none() {
                             ready.push((f.thrower, out(To::Sender, TRACKED_DAMAGE, &marker(&space, ITEM_DOT, tick, *pos, *code))));
                         }
                         if let Some(a) = who {
@@ -3219,7 +3411,7 @@ impl Gear {
                     }
                     ready.push((f.thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, f.kind, pos, victim, f.mag))));
                     let secs = self.weapons_table().pointer("/grenade_properties/stun/stun_length").and_then(Value::as_f64).unwrap_or(1.75) as f32;
-                    ready.push((f.thrower, self.stun_out(&space, victim, who.is_some(), secs)));
+                    ready.push((f.thrower, self.stun_out(&space, victim, who.is_some(), secs, f.thrower)));
                 }
             }
         }
@@ -3374,16 +3566,22 @@ fn ordnance_health(item: [u8; 8]) -> f32 {
 }
 
 /// A STUN FIELD's radius `t` after it went off (`grenade_properties.stun`):
-/// `target_aoe_radius` (1 m), growing by `aoe_radius_growth_rate` (6 m/s)
-/// for `growth_time` (0.5 s) to 4 m, eased out by `growth_exponent` (3:
-/// fast first, then slowing). No recording measured it; the settings'
-/// own numbers, read this way, make the field players see.
+/// growing to `target_aoe_radius` (1 m) over `growth_time` (0.5 s), eased out
+/// by `growth_exponent` (3: fast first, then slowing). Native (social lobby
+/// 2026-12-08, a rolling field): a player 0.85-0.98 m off in its first 0.2 s
+/// and 1.19 m off at 0.58 s was left alone, then stunned at 1.16 m at 0.60 s;
+/// (2026-11-16) a dummy 0.99 m off at 0.41 s was not hit, at 0.92 m it was.
 fn stun_reach(t: Duration) -> f32 {
     let g = |k: &str, def: f64| weapons().pointer(&format!("/grenade_properties/stun/{k}")).and_then(Value::as_f64).unwrap_or(def) as f32;
-    let (start, rate, grow, exp) = (g("target_aoe_radius", 1.0), g("aoe_radius_growth_rate", 6.0), g("growth_time", 0.5).max(0.0), g("growth_exponent", 3.0).max(0.01));
+    let (full, grow, exp) = (g("target_aoe_radius", 1.0), g("growth_time", 0.5).max(0.0), g("growth_exponent", 3.0).max(0.01));
     let p = if grow <= 0.0 { 1.0 } else { (t.as_secs_f32() / grow).clamp(0.0, 1.0) };
-    start + rate * grow * (1.0 - (1.0 - p).powf(exp))
+    full * (1.0 - (1.0 - p).powf(exp))
 }
+/// A STUN FIELD reaches a player this far past its radius, measured to the
+/// body's line (`body_dist`): native stunned at 1.16 m, not at 1.19 m.
+const STUN_BODY_PAD: f32 = 0.175;
+/// And a dummy part this far inside it (native: hit at 0.92 m, not at 0.99 m).
+const STUN_DUMMY_SLACK: f32 = 0.05;
 
 /// Lag compensation: a blast is measured against the victim as the thrower
 /// saw them, at most this far back (beyond it, the thrower's view is too old
@@ -3564,8 +3762,9 @@ mod tests {
         let mut g = Gear::new();
         let now = Instant::now();
         assert_eq!(g.next_due(now), None);
-        g.leaving.insert(addr(), now + LEAVE_DELAY);
-        assert_eq!(g.next_due(now), Some(now + LEAVE_DELAY));
+        let at = now + Duration::from_secs(3);
+        g.later.push((at, addr(), out(To::All, SET_BITS, &[0; 8])));
+        assert_eq!(g.next_due(now), Some(at));
     }
 
     #[test]
@@ -3621,26 +3820,27 @@ mod tests {
     }
 
     #[test]
-    fn area_events_enter_and_free_the_stations_after_a_delay() {
-        // Native lobby recording 2026-11-16: no SetOwner, no LoadoutNumberNotification.
+    fn area_leave_frees_the_stations_on_the_next_loadout_number() {
+        // Native lobby recordings 2026-11-16 and 2026-12-08: the stations
+        // go ~50 ms after the first LoadoutNumberNotification that follows a
+        // leave event, never on a timer, never while inside.
         let mut g = Gear::new();
         g.slots.insert(addr(), 0);
         let t0 = Instant::now();
         assert_eq!(AREA_ENTER_EVENT.to_le_bytes(), [0xc0, 0x64, 0x71, 0xff, 0xde, 0x09, 0x5d, 0x63]);
-        assert!(!g.sends_area_events(addr()));
         g.area_event(addr(), AREA_ENTER_EVENT, t0);
-        assert!(g.sends_area_events(addr()), "no loadout-number guess for this client");
         assert!(g.inside.contains(&addr()));
+        assert!(g.loadout_number(addr()).is_empty(), "inside: a team change or loadout edit");
         assert!(g.area_event(addr(), AREA_LEAVE_EVENT, t0).is_empty());
-        assert!(g.due(t0 + Duration::from_secs(1)).iter().all(|(_, o)| o.ty != SET_BITS));
-        let freed: Vec<_> = g.due(t0 + Duration::from_secs(5)).into_iter().filter(|(_, o)| o.ty == SET_BITS).collect();
+        assert!(g.due(t0 + Duration::from_secs(30)).iter().all(|(_, o)| o.ty != SET_BITS), "no timer");
+        let freed: Vec<_> = g.loadout_number(addr()).into_iter().filter(|o| o.ty == SET_BITS).collect();
         assert_eq!(freed.len(), 8);
         assert!(!g.inside.contains(&addr()));
-        // Walking back in before the delay keeps the stations.
+        // Walking back in before a notification keeps the stations.
         g.area_event(addr(), AREA_ENTER_EVENT, t0);
         g.area_event(addr(), AREA_LEAVE_EVENT, t0);
         g.area_event(addr(), AREA_ENTER_EVENT, t0 + Duration::from_secs(1));
-        assert!(g.due(t0 + Duration::from_secs(9)).iter().all(|(_, o)| o.ty != SET_BITS));
+        assert!(g.loadout_number(addr()).is_empty());
         assert!(g.inside.contains(&addr()));
     }
 
@@ -3794,8 +3994,8 @@ mod tests {
         let v = g.on_message(addr(), ACTIVATE_EXPLOSION, &explosion([40.9, 1.2, -23.5]), Instant::now());
         assert_eq!(v[0].ty, EXPLOSION_PLAYER_DAMAGE);
         assert_eq!(&v[0].body[32..40], &unhex("f034d5099974113f")[..]);
-        assert_eq!(v[1].ty, TRACKED_DAMAGE);
-        assert_eq!(&v[1].body[16..20], &40f32.to_le_bytes());
+        // Native marks only the dummies' hits.
+        assert!(v.iter().all(|o| o.ty != TRACKED_DAMAGE));
         // Out of range: nothing hit.
         let v = g.on_message(addr(), ACTIVATE_EXPLOSION, &explosion([30.0, 1.2, -23.5]), Instant::now());
         assert_eq!(v[0].ty, EXPLOSION_NOTHING_HIT);
@@ -3920,7 +4120,7 @@ mod tests {
         let mut area = [0u8; 64];
         area[4..8].copy_from_slice(&AREA_OBJECT);
         g.observe_physics(addr(), &{
-            let mut d = body(0, [41_500, 900, -24_300]);
+            let mut d = body(0, [42_000, 900, -24_500]);
             d[4..8].copy_from_slice(&AREA_OBJECT);
             d
         });
@@ -3933,7 +4133,7 @@ mod tests {
         // It goes through the level's walls, but not an ENERGY BARRIER.
         let mut wall = vec![0u8; 96];
         wall[12..16].copy_from_slice(&1f32.to_le_bytes());
-        for (k, x) in [41.25f32, 0.95, -24.15].iter().enumerate() {
+        for (k, x) in [41.5f32, 0.95, -24.25].iter().enumerate() {
             wall[16 + 4 * k..20 + 4 * k].copy_from_slice(&x.to_le_bytes());
         }
         wall[28..32].copy_from_slice(&1f32.to_le_bytes());
@@ -3960,6 +4160,8 @@ mod tests {
         for _ in 0..2 {
             v.extend(g.on_message(addr(), MAGAZINE_STATE, &unhex("26452bfcf77799cb86b304072f528195a9509fd4dfc72de3"), t0));
         }
+        // Native's blast goes out on its next frame.
+        v.extend(g.due(t0 + Duration::from_millis(20)).into_iter().map(|(_, o)| o));
         let kinds: Vec<u64> = v.iter().map(|o| o.ty).collect();
         // It landed on the first dummy: native (second recording) hit it for 65.
         assert!(kinds.contains(&EXPLOSION_PLAYER_DAMAGE), "{kinds:x?}");
@@ -4119,7 +4321,10 @@ mod tests {
             a.copy_from_slice(&body(0, [45_640, 1_700, -68_590]));
             a[4..8].copy_from_slice(&AREA_OBJECT);
             g.observe_physics(me, &a);
-            g.on_message(me, MAGAZINE_STATE, &unhex(&format!("26452bfcf77799cb{mag}a9509fd4dfc72de3")), t0)
+            let mut v = g.on_message(me, MAGAZINE_STATE, &unhex(&format!("26452bfcf77799cb{mag}a9509fd4dfc72de3")), t0);
+            // The blast, a frame later.
+            v.extend(g.due(t0 + Duration::from_millis(20)).into_iter().map(|(_, o)| o));
+            v
         };
         let v = det(&mut g, "ee03a6cdb19a7f51");
         let hb = v.iter().find(|o| o.ty == HEALTH_BROADCAST).expect("health");
@@ -4163,7 +4368,8 @@ mod tests {
         let m = v.iter().find(|o| o.ty == TRACKED_DAMAGE).expect("marker");
         assert_eq!(&m.body[8..16], &MARK_SCOUT);
         let dmg = f32::from_le_bytes(m.body[16..20].try_into().expect("4"));
-        assert!((1.0..=7.0).contains(&dmg), "{dmg}");
+        // Native: a 30 shot's splash, 10.5, on a dummy part in its radius.
+        assert!((dmg - 10.5).abs() < 0.01, "{dmg}");
     }
 
     /// Two players in the area, 0.3 m apart: the collision names slot 1 (the
@@ -4244,7 +4450,7 @@ mod tests {
         let late = lifetime(ITEM_DET) + cooldown(ITEM_DET) + REFUND_OVERDUE_SLACK;
         assert!(g.due(t0 + late - Duration::from_secs(1)).iter().all(|(_, o)| o.ty != COOLDOWN_REFUND));
         let v = g.due(t0 + late);
-        assert!(v.iter().any(|(a, o)| *a == me && o.ty == COOLDOWN_REFUND && o.to == To::Sender && o.body == [owner, COOLDOWN_TAIL].concat()));
+        assert!(v.iter().any(|(a, o)| *a == me && o.ty == COOLDOWN_REFUND && o.to == To::All && o.body == [owner, COOLDOWN_TAIL].concat()));
         assert!(g.due(t0 + late * 2).iter().all(|(_, o)| o.ty != COOLDOWN_REFUND), "once");
         // A refund on time clears it.
         g.on_message(me, MAGAZINE_STATE, &state, t0);
@@ -4560,6 +4766,126 @@ mod tests {
         }
     }
 
+    /// Replays a native social-lobby server recording's client messages
+    /// through `Gear` and writes what native's server sent next to what ours
+    /// sends, in time order, for the types the server makes itself:
+    /// `REPLAY_CSV=<msgs.csv> REPLAY_OUT=<file> cargo test --release
+    /// replay_lobby -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn replay_lobby() {
+        use std::fmt::Write as _;
+        use std::io::BufRead;
+        let path = std::env::var("REPLAY_CSV").expect("REPLAY_CSV");
+        let out_path = std::env::var("REPLAY_OUT").expect("REPLAY_OUT");
+        if std::env::var("REPLAY_LOG").is_ok() {
+            let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::new("info")).with_writer(std::io::stderr).try_init();
+        }
+        let mut team_at: HashMap<SocketAddr, Instant> = HashMap::new();
+        let made = [
+            HEALTH_BROADCAST, DEAL_DAMAGE, TRACKED_DAMAGE, PLAYER_KILLED, PLAYER_RESPAWN, SHIELD_REPAIRED,
+            EXPLOSION_PLAYER_DAMAGE, COOLDOWN_ACTIVE, COOLDOWN_REFUND, DESTROY_MAGAZINE, ABILITY_COOLDOWN,
+            ABILITY_ACTIVATE, MAGAZINE_STATE, HEAL_BUBBLE_PARAMS, SET_BITS, SPAWN_MAGAZINE, super::super::msg::STUN,
+        ];
+        let name = |ty: u64| -> String {
+            [
+                (HEALTH_BROADCAST, "Health"), (DEAL_DAMAGE, "DealDamage"), (TRACKED_DAMAGE, "TrackedDamage"),
+                (PLAYER_KILLED, "Killed"), (PLAYER_RESPAWN, "Respawn"), (SHIELD_REPAIRED, "ShieldRepaired"),
+                (EXPLOSION_PLAYER_DAMAGE, "ExplosionDamage"), (COOLDOWN_ACTIVE, "CooldownActive"),
+                (COOLDOWN_REFUND, "CooldownRefund"), (DESTROY_MAGAZINE, "DestroyMagazine"),
+                (ABILITY_COOLDOWN, "AbilityCooldown"), (ABILITY_ACTIVATE, "AbilityActivate"),
+                (MAGAZINE_STATE, "MagazineState"), (HEAL_BUBBLE_PARAMS, "HealBubble"), (SET_BITS, "SetBits"),
+                (SPAWN_MAGAZINE, "SpawnMagazine"), (super::super::msg::STUN, "Stun"),
+            ]
+            .iter()
+            .find(|(t, _)| *t == ty)
+            .map_or_else(|| format!("{ty:#x}"), |(_, n)| (*n).to_string())
+        };
+        let mut g = Gear::new();
+        let t0 = Instant::now();
+        let peer = |n: u32| -> SocketAddr { format!("10.0.0.1:{}", 20000 + n).parse().expect("addr") };
+        let mut log = String::new();
+        let f = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&path).expect("csv"));
+        for line in f.lines().skip(1) {
+            let line = line.expect("line");
+            let c: Vec<&str> = line.split(',').collect();
+            if c.len() < 9 {
+                continue;
+            }
+            let t: f64 = c[1].parse().unwrap_or(0.0);
+            let at = t0 + Duration::from_secs_f64(t);
+            let Ok(ty) = u64::from_str_radix(c[3].trim_start_matches("0x"), 16) else { continue };
+            let d = unhex(c[7]);
+            // -1: native's server's own messages (not a client's).
+            let Ok(p) = c[8].trim().parse::<u32>() else { continue };
+            g.replay_now = Some(at);
+            for (who, o) in g.due(at) {
+                let o = g.finish(o);
+                if made.contains(&o.ty) {
+                    let _ = writeln!(log, "{t:8.3} OURS   {:<16} {:?} from p{} {}", name(o.ty), o.to, who.port() - 20000, hex(&o.body));
+                }
+            }
+            match c[0] {
+                "c2s" => {
+                    let from = peer(p);
+                    g.teams.entry(from).or_insert(3);
+                    if ty == super::super::msg::PHYSICS {
+                        if d.len() == 64 && d[4..8] == BODY_OBJECT {
+                            g.slots.insert(from, u32::from(u16::from_le_bytes([d[0], d[1]])));
+                        }
+                        g.observe_physics_at(from, &d, at);
+                    } else if ty == super::super::msg::EQUIPMENT && d.len() == 56 {
+                        g.set_equipment(from, &d);
+                    } else if ty == super::super::msg::LOADOUT_NUMBER {
+                        // As the session: not within 2 s of a team change.
+                        if team_at.get(&from).is_none_or(|t| at.duration_since(*t) >= Duration::from_secs(2)) {
+                            for o in g.loadout_number(from) {
+                                let o = g.finish(o);
+                                let _ = writeln!(log, "{t:8.3} OURS   {:<16} {:?} from p{p} {}", name(o.ty), o.to, hex(&o.body));
+                            }
+                        }
+                    } else if ty == super::super::msg::COMPONENT_EVENT && d.len() >= 8 {
+                        for o in g.area_event(from, arr8_u64(&d), at) {
+                            let o = g.finish(o);
+                            let _ = writeln!(log, "{t:8.3} OURS   {:<16} {:?} from p{p} {}", name(o.ty), o.to, hex(&o.body));
+                        }
+                    } else if handles(ty) {
+                        let _ = writeln!(log, "{t:8.3} CLIENT p{p} {:<16} {}", name(ty), hex(&d));
+                        for o in g.on_message(from, ty, &d, at) {
+                            let o = g.finish(o);
+                            if made.contains(&o.ty) {
+                                let _ = writeln!(log, "{t:8.3} OURS   {:<16} {:?} from p{p} {}", name(o.ty), o.to, hex(&o.body));
+                            }
+                        }
+                    }
+                }
+                // The lobby's team orbs: a victim not on blue or orange is not hit.
+                "s2c" if ty == super::super::msg::ENTRANT_TEAM_CHANGED && d.len() >= 10 => {
+                    let slot = u32::from(d[0]);
+                    let team = d[8];
+                    let who: Vec<SocketAddr> = g.slots.iter().filter(|(_, s)| **s == slot).map(|(a, _)| *a).collect();
+                    for a in who {
+                        g.teams.insert(a, team);
+                        team_at.insert(a, at);
+                    }
+                }
+                "s2c" if made.contains(&ty) => {
+                    let _ = writeln!(log, "{t:8.3} NATIVE {:<16} to p{p} {}", name(ty), hex(&d));
+                }
+                _ => {}
+            }
+        }
+        std::fs::write(&out_path, log).expect("write");
+    }
+
+    fn arr8_u64(d: &[u8]) -> u64 {
+        u64::from_le_bytes(d[..8].try_into().expect("8"))
+    }
+
+    fn hex(d: &[u8]) -> String {
+        d.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     /// A player who rejoined (generation 1) is hit by shots naming them with
     /// the generation in the id (dyson, 2026-11-20: they took no damage), and
     /// their health and kill carry the full handle.
@@ -4684,13 +5010,14 @@ mod tests {
         assert!(g.matrices.is_empty());
     }
 
-    /// INSTANT REPAIR: when its thrower's client says it popped, 50 back at
-    /// once to teammates within 3.5 m, credited to the thrower.
+    /// INSTANT REPAIR (native lobby 2026-12-08): its client says thrown as it
+    /// pops; 50 back at once to teammates within 3.5 m (the hit kept, kind
+    /// and all), credited to the thrower, then the server's used state and
+    /// cooldown 110 ms later.
     #[test]
     fn instant_repair_heals_teammates_at_once() {
         let (mut g, me, them, t0) = two_in_the_area();
-        g.on_message(me, BULLET_COLLISION, &head_shot_on_slot_1(), t0);
-        for _ in 0..3 {
+        for _ in 0..4 {
             g.on_message(me, BULLET_COLLISION, &head_shot_on_slot_1(), t0);
         }
         assert_eq!(g.lives.get(&them).map(|l| l.health), Some(112.0 - 4.0 * 13.5));
@@ -4698,19 +5025,28 @@ mod tests {
         g.teams.insert(me, 0);
         g.teams.insert(them, 0);
         let mag = "84fec19782c6fd39";
-        g.on_message(me, SPAWN_MAGAZINE, &unhex(&format!("f234d5099974113f010000009d24204220836f3f5f49bfc1e9ed9ca8b1d0e8c8{mag}")), t0);
+        assert_eq!(ITEM_BURST, unhex("a4579dccd8c72de3").as_slice());
+        g.on_message(me, SPAWN_MAGAZINE, &unhex(&format!("f234d5099974113f010000009d24204220836f3f5f49bfc1a4579dccd8c72de3{mag}")), t0);
         g.on_message(me, MAGAZINE_STATE, &unhex(&format!("193a620c7adae243{mag}6388fd280387e323")), t0);
-        let v = g.on_message(me, MAGAZINE_STATE, &unhex(&format!("193a620c7adae243{mag}6281fb261b84f533")), t0);
-        assert!(v.iter().any(|o| o.ty == HEALTH_BROADCAST));
-        assert!(v.iter().any(|o| o.ty == COOLDOWN_ACTIVE));
+        let v = g.on_message(me, MAGAZINE_STATE, &unhex(&format!("193a620c7adae243{mag}a9509fd4dfc72de3")), t0);
+        assert!(v.iter().any(|o| o.ty == SHIELD_REPAIRED));
+        let h = v.iter().find(|o| o.ty == HEALTH_BROADCAST).expect("health");
+        assert_eq!(h.body[20..24], PART_HEAD.to_le_bytes(), "the hit's kind kept");
+        assert!(v.iter().all(|o| o.ty != COOLDOWN_ACTIVE), "not yet");
         assert_eq!(g.lives.get(&them).map(|l| l.health), Some(112.0 - 4.0 * 13.5 + 50.0));
         assert_eq!(g.credits, vec![Credit::Heal { by: me, amount: 50.0 }]);
+        let later = g.due(t0 + BURST_USED_AFTER);
+        assert!(later.iter().any(|(_, o)| o.ty == MAGAZINE_STATE && o.body[16..] == MAG_USED));
+        assert!(later.iter().any(|(_, o)| o.ty == COOLDOWN_ACTIVE));
+        // The client's own used state after that does not heal again.
+        let v = g.on_message(me, MAGAZINE_STATE, &unhex(&format!("193a620c7adae243{mag}6281fb261b84f533")), t0);
+        assert!(v.iter().all(|o| o.ty != HEALTH_BROADCAST));
     }
 
-    /// INSTANT REPAIR thrown (not just let go of): its later used state still
-    /// heals (the throw used to end it, and the used state was ignored).
+    /// A TRANSLOCATOR (`symbol("loc")`, which 0.4.6 took for the INSTANT
+    /// REPAIR) heals nobody; its cooldown follows its client's used state.
     #[test]
-    fn instant_repair_thrown_still_heals() {
+    fn translocator_does_not_heal() {
         let (mut g, me, them, t0) = two_in_the_area();
         for _ in 0..4 {
             g.on_message(me, BULLET_COLLISION, &head_shot_on_slot_1(), t0);
@@ -4719,11 +5055,11 @@ mod tests {
         g.teams.insert(them, 0);
         let mag = "84fec19782c6fd39";
         g.on_message(me, SPAWN_MAGAZINE, &unhex(&format!("f234d5099974113f010000009d24204220836f3f5f49bfc1e9ed9ca8b1d0e8c8{mag}")), t0);
-        g.on_message(me, MAGAZINE_STATE, &unhex(&format!("193a620c7adae243{mag}6388fd280387e323")), t0);
         g.on_message(me, MAGAZINE_STATE, &unhex(&format!("193a620c7adae243{mag}a9509fd4dfc72de3")), t0);
         let v = g.on_message(me, MAGAZINE_STATE, &unhex(&format!("193a620c7adae243{mag}6281fb261b84f533")), t0);
-        assert!(v.iter().any(|o| o.ty == HEALTH_BROADCAST));
-        assert_eq!(g.lives.get(&them).map(|l| l.health), Some(112.0 - 4.0 * 13.5 + 50.0));
+        assert!(v.iter().all(|o| o.ty != HEALTH_BROADCAST));
+        assert!(v.iter().any(|o| o.ty == COOLDOWN_ACTIVE));
+        assert_eq!(g.lives.get(&them).map(|l| l.health), Some(112.0 - 4.0 * 13.5));
     }
 
     /// A STUN FIELD rolls with its grenade: once the grenade has moved on,
@@ -4817,8 +5153,10 @@ mod tests {
         assert_eq!(crate::sns::symbol("wraith"), TAC_WRAITH);
     }
 
-    /// ARC MINE: armed 3.5 s after it is let go of, an enemy within 3.5 m sets
-    /// it off, 1 s later it stuns them (credited to the thrower) and is used up.
+    /// ARC MINE (native lobby 2026-12-08): its cooldown at the spawn; armed
+    /// (the server's armed state) 3.26 s after it sticks, an enemy within
+    /// 3.5 m sets it off, 1 s later it stuns them (credited to the thrower),
+    /// and the server sends no used state or cooldown of its own then.
     #[test]
     fn arc_mine_arms_detects_and_stuns() {
         let (mut g, me, them, t0) = two_in_the_area();
@@ -4826,18 +5164,20 @@ mod tests {
         g.teams.insert(them, 1);
         g.credits.clear();
         let mag = "658d84f5712baa05";
-        g.on_message(me, SPAWN_MAGAZINE, &unhex(&format!("f134d5099974113f01000000211e8241da8ec03faea66dc1e9f091a8b1d0e8c8{mag}")), t0);
+        let v = g.on_message(me, SPAWN_MAGAZINE, &unhex(&format!("f134d5099974113f01000000211e8241da8ec03faea66dc1e9f091a8b1d0e8c8{mag}")), t0);
+        assert!(v.iter().any(|o| o.ty == COOLDOWN_ACTIVE && o.to == To::All), "cooldown at the spawn");
         g.on_message(me, MAGAZINE_STATE, &unhex(&format!("3c7045ed2b0f6742{mag}1b0b211b29d4d241")), t0);
-        g.on_message(me, MAGAZINE_STATE, &unhex(&format!("3c7045ed2b0f6742{mag}6388fd280387e323")), t0);
+        g.on_message(me, MAGAZINE_STATE, &unhex(&format!("3c7045ed2b0f6742{mag}a9509fd4dfc72de3")), t0);
         // It stuck a metre from slot 1.
         g.thrown_at.insert(me, [45.1, 1.0, -25.3]);
-        let stuns = |v: &[(SocketAddr, Out)]| v.iter().filter(|(_, o)| o.ty == STUN_MSG).count();
+        let stuns = |v: &[(SocketAddr, Out)]| v.iter().filter(|(_, o)| o.ty == STUN_PLAYER_MSG).count();
         assert_eq!(stuns(&g.due(t0 + Duration::from_secs(1))), 0, "not armed yet");
+        let armed = g.due(t0 + Duration::from_millis(3300));
+        assert!(armed.iter().any(|(_, o)| o.ty == MAGAZINE_STATE && o.body[16..] == MAG_ARMED));
         assert_eq!(stuns(&g.due(t0 + Duration::from_millis(3600))), 0, "set off: goes off 1 s later");
         let v = g.due(t0 + Duration::from_millis(4700));
         assert_eq!(stuns(&v), 1);
-        assert!(v.iter().any(|(_, o)| o.ty == MAGAZINE_STATE && o.body[16..] == MAG_USED));
-        assert!(v.iter().any(|(_, o)| o.ty == COOLDOWN_ACTIVE));
+        assert!(v.iter().all(|(_, o)| o.ty != MAGAZINE_STATE && o.ty != COOLDOWN_ACTIVE), "{v:?}");
         assert_eq!(g.credits, vec![Credit::Stun { by: me }]);
         assert!(g.mines.is_empty());
     }
@@ -4852,7 +5192,7 @@ mod tests {
         g.teams.insert(them, 1);
         let mag = "658d84f5712baa05";
         g.on_message(me, SPAWN_MAGAZINE, &unhex(&format!("f134d5099974113f01000000211e8241da8ec03faea66dc1e9f091a8b1d0e8c8{mag}")), t0);
-        g.on_message(me, MAGAZINE_STATE, &unhex(&format!("3c7045ed2b0f6742{mag}6388fd280387e323")), t0);
+        g.on_message(me, MAGAZINE_STATE, &unhex(&format!("3c7045ed2b0f6742{mag}a9509fd4dfc72de3")), t0);
         g.thrown_at.insert(me, [45.1, 1.0, -25.3]);
         // A PULSAR shot on the mine (target = the mine, in the area's space).
         let mut bc = head_shot_on_slot_1();
@@ -4868,7 +5208,7 @@ mod tests {
         assert!(v.iter().any(|o| o.ty == DEAL_DAMAGE), "{v:?}");
         // Its owner never says so: the server takes it down, with no stun.
         let v = g.due(t0 + Duration::from_secs(5));
-        assert!(v.iter().all(|(_, o)| o.ty != STUN_MSG));
+        assert!(v.iter().all(|(_, o)| o.ty != STUN_PLAYER_MSG));
         assert!(v.iter().any(|(_, o)| o.ty == MAGAZINE_STATE && o.body[16..] == MAG_USED));
         assert!(g.mines.is_empty());
     }
@@ -4882,7 +5222,7 @@ mod tests {
         g.teams.insert(them, 1);
         let mag = "658d84f5712baa05";
         g.on_message(me, SPAWN_MAGAZINE, &unhex(&format!("f134d5099974113f01000000211e8241da8ec03faea66dc1e9f091a8b1d0e8c8{mag}")), t0);
-        g.on_message(me, MAGAZINE_STATE, &unhex(&format!("3c7045ed2b0f6742{mag}6388fd280387e323")), t0);
+        g.on_message(me, MAGAZINE_STATE, &unhex(&format!("3c7045ed2b0f6742{mag}a9509fd4dfc72de3")), t0);
         g.thrown_at.insert(me, [50.0, 1.0, -25.3]);
         g.due(t0);
         let none = |_: f32| 10.0;
@@ -4891,7 +5231,7 @@ mod tests {
         let v = g.blast_mines(them, [50.5, 1.0, -25.3], 2.5, &none, t0);
         assert!(v.iter().any(|o| o.ty == DEAL_DAMAGE));
         let v = g.due(t0 + Duration::from_secs(1));
-        assert!(v.iter().all(|(_, o)| o.ty != STUN_MSG));
+        assert!(v.iter().all(|(_, o)| o.ty != STUN_PLAYER_MSG));
         assert!(g.mines.is_empty());
     }
 
@@ -4990,7 +5330,7 @@ mod tests {
             wall[16 + 4 * k..20 + 4 * k].copy_from_slice(&x.to_le_bytes());
         }
         g.wall_placed(me, &wall, t0);
-        let stuns = |v: &[(SocketAddr, Out)]| v.iter().filter(|(_, o)| o.ty == STUN_MSG).count();
+        let stuns = |v: &[(SocketAddr, Out)]| v.iter().filter(|(_, o)| o.ty == STUN_PLAYER_MSG).count();
         assert_eq!(stuns(&g.due(t0 + Duration::from_secs(1))), 0, "still charging");
         let v = g.due(t0 + Duration::from_millis(1300));
         assert_eq!(stuns(&v), 1);
@@ -5044,14 +5384,19 @@ mod tests {
         assert!(g.neutrons.is_empty(), "too far apart");
     }
 
-    /// STUN FIELD: 1 m when it goes off, 4 m from 0.5 s on (the settings).
+    /// STUN FIELD: nothing when it goes off, 1 m from 0.5 s on, eased out
+    /// (native's: a player 1.19 m off at 0.58 s left alone, 1.16 m at 0.60 s stunned).
     #[test]
     fn stun_field_grows_to_its_settings_size() {
-        assert!((stun_reach(Duration::ZERO) - 1.0).abs() < 0.01);
+        assert!(stun_reach(Duration::ZERO).abs() < 0.01);
+        let early = stun_reach(Duration::from_millis(183)) + STUN_BODY_PAD;
+        assert!(early < 0.98, "{early}");
         let mid = stun_reach(Duration::from_millis(250));
-        assert!(mid > 2.5 && mid < 4.0, "{mid}");
-        assert!((stun_reach(Duration::from_secs(1)) - 4.0).abs() < 0.01);
-        assert!((stun_reach(Duration::MAX) - 4.0).abs() < 0.01);
+        assert!(mid > 0.8 && mid < 1.0, "{mid}");
+        assert!((stun_reach(Duration::from_secs(1)) - 1.0).abs() < 0.01);
+        assert!((stun_reach(Duration::MAX) - 1.0).abs() < 0.01);
+        let full = stun_reach(Duration::from_millis(600)) + STUN_BODY_PAD;
+        assert!(full >= 1.16 && full < 1.19, "{full}");
     }
 
     /// A STUN FIELD never stuns its own thrower, even one standing in it
@@ -5194,7 +5539,8 @@ mod tests {
         assert!(before(&g, me) <= me0, "the user is not healed");
         // Past its 10 s: 3 each at most, then nothing more.
         g.due(t0 + Duration::from_secs(10));
-        g.due(t0 + Duration::from_secs(12));
+        // (Before regeneration starts at 11.5 s.)
+        g.due(t0 + Duration::from_secs(11));
         assert!((before(&g, them) - them0 - 3.0).abs() < 0.05);
         assert!((healed(&g) - 3.0).abs() < 0.05);
         assert!(g.oc_heals.is_empty());
@@ -5267,18 +5613,30 @@ mod tests {
         g.hurt(me, 50.0, HURT_EXPLOSION, [0.0; 3], MARK_ROCKET, None);
         let t = Instant::now();
         assert!(g.due(t + Duration::from_secs(5)).iter().all(|(_, o)| o.ty != HEALTH_BROADCAST), "too early");
-        let first = g.due(t + Duration::from_millis(12_500));
+        assert!(g.due(t + Duration::from_millis(11_400)).iter().all(|(_, o)| o.ty != HEALTH_BROADCAST), "native: 11.5 s");
+        // Native (lobby 2026-12-08): the last hit kept, its kind + 8, a
+        // broadcast each frame, 112 in 1.5 s.
+        let first = g.due(t + Duration::from_millis(11_510));
         let hb = &first.iter().find(|(_, o)| o.ty == HEALTH_BROADCAST).expect("regen").1;
-        assert_eq!(&hb.body[20..24], &8u32.to_le_bytes());
+        assert_eq!(&hb.body[20..24], &(HURT_EXPLOSION + 8).to_le_bytes());
+        assert_eq!(&hb.body[28..32], &[0; 4]);
+        assert_eq!(&hb.body[56..64], &MARK_ROCKET);
         let mut last = Vec::new();
-        for k in 1..40 {
-            last = g.due(t + Duration::from_millis(12_500 + 50 * k));
-            if last.iter().any(|(_, o)| o.ty == HEALTH_BROADCAST && o.body[20..24] == [0; 4]) {
+        let mut ticks = 1;
+        for k in 1..400 {
+            last = g.due(t + Duration::from_millis(11_510 + 10 * k));
+            if last.iter().any(|(_, o)| o.ty == HEALTH_BROADCAST) {
+                ticks += 1;
+            }
+            if last.iter().any(|(_, o)| o.ty == HEALTH_BROADCAST && o.body[20..24] == HURT_EXPLOSION.to_le_bytes()) {
                 break;
             }
         }
+        assert!(ticks > 50, "every frame: {ticks}");
+        // The end: the hit's own record at full.
         let hb = &last.iter().find(|(_, o)| o.ty == HEALTH_BROADCAST).expect("full").1;
         assert_eq!(&hb.body[12..16], &112f32.to_le_bytes());
+        assert_eq!(&hb.body[20..24], &HURT_EXPLOSION.to_le_bytes());
         assert!(g.due(t + Duration::from_secs(30)).iter().all(|(_, o)| o.ty != HEALTH_BROADCAST), "stops at full");
     }
 
@@ -5332,7 +5690,7 @@ mod tests {
         assert!(g.due(t0).is_empty());
         let at = g.due(t0 + Duration::from_millis(200));
         assert_eq!(at[0].1, out(To::All, MAGAZINE_STATE, &unhex("26452bfcf77799cb86b304072f5281956281fb261b84f533")));
-        assert_eq!(at[1].1, out(To::Sender, COOLDOWN_ACTIVE, &unhex("f234d5099974113f58c51a933fe33556")));
+        assert_eq!(at[1].1, out(To::All, COOLDOWN_ACTIVE, &unhex("f234d5099974113f58c51a933fe33556")));
         let end = g.due(t0 + Duration::from_secs(3));
         assert_eq!(end[0].1, out(To::All, DESTROY_MAGAZINE, &unhex("86b304072f528195")));
     }

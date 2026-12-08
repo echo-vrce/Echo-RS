@@ -3,6 +3,41 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.4.7 (2026-12-08)
+
+### Fixes
+- Social lobby gear stations: taking a gun now updates that station for
+  everyone, as native does (both of its replicated vars go to 0, and back to
+  1.0 when it is put back or the player leaves). Before, only PULSAR showed
+  on other players' stands and hands.
+- Combat room props players shoot come to rest where native's do (the
+  combat area's object frame is now sent).
+- Combat, matched to the native lobby recording:
+  - Training dummies are hit per body part, as native's are.
+  - A COMET splash on a dummy does native's damage.
+  - The detonator's blast lands one frame after it goes off, with native's
+    reach through barriers.
+  - The stun field grows to its full size as native's does.
+  - Barrier break events repeat at native's frame timing.
+- Private matches:
+  - Ready and Restart presses reach every other player, so the other team
+    sees a restart request.
+  - After a goal, the disc spawns in the colour of the team scored on, not
+    grey. The first launch uses the DISC LOCATION side's colour.
+  - Everyone sees a launcher move when one player uses it (clients'
+    launcher events are relayed).
+  - The podium stays up after the match until Lobby is pressed, which
+    takes everyone back to the lobby. Before, it went after about 30 s.
+  - The team switch reply carries the player's team slot, as native's does.
+  - RULES screen: row 1.1 is GOAL STOPS TIME and row 5.1 is GOALIE PING
+    ADV (they were swapped).
+  - OVERTIME rule: 0 (the default) gives overtime for any round tied at time
+    up, 1 (MATCH END) only for the round that would end the match. Overtime
+    runs on a 2:00 clock, and a scoreless overtime round starts another
+    without a second draw call.
+  - ROUNDS PLAYED on best of needs half the round count, rounded up (one
+    round of two ends the match, as native).
+
 ## 0.4.6 (2026-12-06)
 
 ### Fixes

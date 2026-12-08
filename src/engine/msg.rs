@@ -241,6 +241,10 @@ pub const EV_ANNOUNCER_GOAL_3: u64 = 0x6cfb_6cd1_5bd1_90a7;
 /// disc goes to orange).
 pub const EV_LIGHT_ORANGE: u64 = 0x54cd_84e5_4d95_66f2;
 pub const EV_FX_ORANGE: u64 = 0x52ae_1390_2597_cf66;
+/// The blue pair: the relaunch after orange scores (native private match
+/// 2026-12-08: the disc lit blue over blue's nest; ours had shown it white).
+pub const EV_LIGHT_BLUE: u64 = 0x033b_8de3_4bac_42ed;
+pub const EV_FX_BLUE: u64 = 0x9b7a_2d60_9a74_bd91;
 
 // ── Private match (echo_arena_private) ─────────────────────────────────────
 pub const MODE_ARENA_PRIVATE: u64 = 0x0999_0965_f4db_8c03;
@@ -266,6 +270,10 @@ pub const BTN_PAUSE_BLUE: u64 = 0xe292_0479_4d3d_c819;
 /// `nevt_return_to_lobby_request` (Lobby).
 pub const BTN_REMATCH: u64 = 0x8ef2_3f7c_6f2d_03e6;
 pub const BTN_LOBBY: u64 = 0xc778_b098_5921_1cea;
+/// Post-match (native private arena, 2026-12-08): 1 three frames into the
+/// celebration's update, 0 when Lobby is pressed. The end podium (REMATCH /
+/// LOBBY) goes with it.
+pub const VAR_POST_MATCH: u64 = 0x5ef7_7e9e_acc1_27c0;
 /// Sent by the client by itself (twice) as post_match_celebration_update
 /// begins; not a button. Name unknown.
 pub const EV_CLIENT_AT_CELEBRATION: u64 = 0x184d_b492_6b1d_09de;

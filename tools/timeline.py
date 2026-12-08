@@ -41,7 +41,7 @@ def flush_run():
 for r in csv.DictReader(open(sys.argv[1])):
     t, name, d = r["t"], r["name"], r["dir"]
     data = bytes.fromhex(r["hex"])
-    if name == "SR15NetReplicatedDeltaUnreliableVars" and d == "s2c":
+    if name == "SR15NetReplicatedDeltaUnreliableVars" and d == "s2c" and len(data) >= 30:
         stream = struct.unpack_from("<I", data, 8)[0]
         cnt = struct.unpack_from("<H", data, 28)[0]
         for i in range(cnt):

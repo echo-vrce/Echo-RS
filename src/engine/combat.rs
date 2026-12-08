@@ -242,14 +242,14 @@ fn game_state_handle(level: u64) -> Option<u16> {
 }
 
 /// The module of the capture volume's and the barriers' events.
-const OBJECT_MODULE: u64 = 0x6aea_99ee_b2ba_b6c4;
+pub const OBJECT_MODULE: u64 = 0x6aea_99ee_b2ba_b6c4;
 /// A client's gear went active (filter 13, its own handle as origin, on a
 /// gear handle of the level). Native relays it, then sends `EV_GEAR_SHOW`
 /// itself on each of the level's gear handles (filter 13, origin all ones),
 /// to everyone, the sender too, on that tick and the next. Without it the
 /// others' guns stayed hidden (disabled, as after a round's end).
 pub const EV_GEAR_ACTIVE: u64 = 0x3747_ffc2_ad88_6478;
-const EV_GEAR_SHOW: u64 = 0x3559_d364_79b0_b8bd;
+pub const EV_GEAR_SHOW: u64 = 0x3559_d364_79b0_b8bd;
 
 /// The level's gear handles (from the recordings: Dyson, Combustion,
 /// Fission and Gauss, all on `OBJECT_MODULE`).

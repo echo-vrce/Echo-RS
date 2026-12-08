@@ -110,19 +110,36 @@ const GRAB_VARS: [(u32, u32, &[(u64, u64)]); 3] = [
 /// The lobby combat room's level scripts, as native's server runs them
 /// (`captures/netrec-native-srv-1201`, 2026-11-18): a client's server-only
 /// event (sym, net handle) sets a var's low word (the high one stays the
-/// baseline's, see [`LO32_VARS`]). Area enter/exit on handles 0xa8 and 0xb7
-/// (1.0 / 0.0), the ability station on 0xc6 (used 0, ready 1), and 0xb7's
-/// second trigger (exit 0.0; enter 1.0 by its pair, not seen changing).
-const LOBBY_REFLEXES: [(u64, u16, u64, u32); 8] = [
-    (0xfbc0_427a_c211_919e, 0xa8, 0xec48_aa3f_f874_8bae, 0),
-    (0xfbc0_427a_c211_919f, 0xa8, 0xec48_aa3f_f874_8bae, 0x3f80_0000),
-    (0xfbc0_427a_c211_919e, 0xb7, 0xab54_4d4b_2113_0c68, 0),
-    (0xfbc0_427a_c211_919f, 0xb7, 0xab54_4d4b_2113_0c68, 0x3f80_0000),
+/// baseline's, see [`lo32_var`]). The ability station on 0xc6 (used 0,
+/// ready 1). The gear stations' are [`STATION_VARS`].
+const LOBBY_REFLEXES: [(u64, u16, u64, u32); 2] = [
     (0xea7a_6e23_ed5c_ace2, 0xc6, 0x01d5_d534_863e_cb0e, 0),
     (0x8a4a_9239_b3d3_06ac, 0xc6, 0x01d5_d534_863e_cb0e, 1),
-    (0x635d_09de_ff71_64c0, 0xb7, 0xcb3e_710e_2dd8_e5c2, 0),
-    (0x635d_09de_ff71_64c1, 0xb7, 0xcb3e_710e_2dd8_e5c2, 0x3f80_0000),
 ];
+
+/// The lobby's gear stations (8 sets of 15, one per player slot; SetBits
+/// index `set * 15 + slot`), each on net handle `STATION_HANDLE + index`
+/// with two vars, 1.0 while its gun is on the stand. Native's server
+/// (`captures/netrec-20261208_043130_7844`, every gun taken and put back by
+/// two players): taking one, the client sends `STATION_TAKEN_B` then
+/// `STATION_TAKEN_A` on the station's handle and both vars go to 0; when
+/// its bit is cleared again (another gun taken, or the player gone) both go
+/// back to 1.0 with no event from anyone. Without them only PULSAR showed:
+/// the others' stands and hands kept the default gun. (The 2026-11-18
+/// recording's "area" triggers on 0xa8 and 0xb7 were slot 0's last two.)
+const STATION_HANDLE: u16 = 0x4e;
+const STATION_TAKEN_A: u64 = 0xfbc0_427a_c211_919e;
+const STATION_BACK_A: u64 = 0xfbc0_427a_c211_919f;
+const STATION_TAKEN_B: u64 = 0x635d_09de_ff71_64c0;
+const STATION_BACK_B: u64 = 0x635d_09de_ff71_64c1;
+include!("data/lobby_station_vars.rs");
+const ON_STAND: u32 = 0x3f80_0000;
+
+/// A lobby var whose high word is a per-level version: only its low word
+/// is ours (the ability station's and the gear stations').
+pub fn lo32_var(h: u64) -> bool {
+    h == 0x01d5_d534_863e_cb0e || STATION_VARS.iter().any(|&(a, b)| a == h || b == h)
+}
 /// The lobby combat room's barriers (net handle, var): the var is 0 while the
 /// barrier is down, 1 once it respawns. 64/65/66 were seen breaking in the same
 /// capture; the rest follow from them by `tools/gen_combat_vars.py`'s
@@ -140,8 +157,6 @@ pub const LOBBY_BARRIER_VARS: [(u16, u64); 11] = [
     (67, 0x33b2_a425_2014_fd74),
     (68, 0x5cf2_3bc0_390a_7b54),
 ];
-/// Vars whose high word is a per-level version: only their low word is ours.
-pub const LO32_VARS: [u64; 4] = [0xec48_aa3f_f874_8bae, 0xab54_4d4b_2113_0c68, 0x01d5_d534_863e_cb0e, 0xcb3e_710e_2dd8_e5c2];
 
 /// An object whose owner has sent no record of it for this long is the
 /// server's again. A client stops sending what it threw once it comes to
@@ -465,6 +480,9 @@ fn baselines() -> &'static [(u32, u64, Vec<u8>)] {
         vec![
             (0xb1c7_5c04, 0x2100, unhex(include_str!("data/props_b1c75c04.hex"))),
             (0xd33d_44b7, 0x324b, unhex(include_str!("data/props_d33d44b7.hex"))),
+            // The combat area's objects (native lobby 2026-12-08: its own
+            // 168-byte frame, where the props players shoot come to rest).
+            (0xfc2b_4526, 0x4396, unhex(include_str!("data/props_26452bfc.hex"))),
         ]
     })
 }
@@ -501,6 +519,15 @@ impl Props {
                 self.set_var(var, u64::from(v));
             }
         }
+        if let Some(&(a, b)) = handle.checked_sub(STATION_HANDLE).and_then(|i| STATION_VARS.get(usize::from(i))) {
+            match sym {
+                STATION_TAKEN_A => self.set_var(a, 0),
+                STATION_BACK_A => self.set_var(a, u64::from(ON_STAND)),
+                STATION_TAKEN_B => self.set_var(b, 0),
+                STATION_BACK_B => self.set_var(b, u64::from(ON_STAND)),
+                _ => {}
+            }
+        }
         match sym {
             FURY_ENGINE_ON if self.entry(FURY_CONTROLLER).is_some_and(|c| c.owner == Some(from)) => {
                 tracing::info!(%from, "Fury: engine on");
@@ -512,6 +539,14 @@ impl Props {
                 self.engine_off();
             }
             _ => {}
+        }
+    }
+
+    /// Gear station `index`'s bit cleared: its gun is on the stand again.
+    pub fn station_freed(&mut self, index: u32) {
+        if let Some(&(a, b)) = STATION_VARS.get(index as usize) {
+            self.set_var(a, u64::from(ON_STAND));
+            self.set_var(b, u64::from(ON_STAND));
         }
     }
 
@@ -1015,7 +1050,7 @@ mod tests {
     fn untouched_sets_are_sent_as_native_sent_them() {
         let p = Props::new();
         let out = p.broadcast(0, 0);
-        assert_eq!(out.len(), 2);
+        assert_eq!(out.len(), 3);
         for ((_, _, native), (_, ours)) in baselines().iter().zip(&out) {
             assert_eq!(ours.len(), native.len());
             // All but the time word.
@@ -1069,5 +1104,33 @@ mod tests {
         let (v, changed) = p.vars();
         assert!(changed && v.contains(&(0x6a2a_ca43_5523_d9d2, 1)));
         assert!(!v.iter().any(|e| e.0 == 0x7452_cb20_8066_2e3a));
+    }
+
+    /// Native's gear stations (netrec-20261208_043130_7844): slot 1 takes
+    /// its second gun (SetBits index 16, handle 0x5e), both vars to 0; the
+    /// bit cleared, both back to 1.0. Every var is in the lobby baseline.
+    #[test]
+    fn gear_station_vars_follow_native() {
+        let mut p = Props::new();
+        p.on_event(addr(), STATION_TAKEN_B, 0x5e);
+        p.on_event(addr(), STATION_TAKEN_A, 0x5e);
+        let (v, _) = p.vars();
+        assert!(v.contains(&(0x6993_493e_5b62_fe78, 0)) && v.contains(&(0x09f9_757b_57a9_17d2, 0)), "{v:x?}");
+        p.station_freed(16);
+        let (v, _) = p.vars();
+        assert!(v.contains(&(0x6993_493e_5b62_fe78, 0x3f80_0000)) && v.contains(&(0x09f9_757b_57a9_17d2, 0x3f80_0000)));
+        // The recording's other handles, by the table.
+        for (h, a, b) in [
+            (0x4e, 0x051f_a8af_8021_d0f4, 0x6575_94ea_8cea_395e),
+            (0x6d, 0x9142_2a93_52f6_6506, 0xf128_16d6_5e3d_8cac),
+            (0x7c, 0x928e_54e7_90ab_cdaa, 0xf2e4_68a2_9c60_2400),
+        ] {
+            assert_eq!(STATION_VARS[usize::from(h - STATION_HANDLE)], (a, b));
+        }
+        let base = crate::engine::msg::baseline(crate::engine::msg::LEVEL_SOCIAL, 0).expect("lobby baseline");
+        for &(a, b) in &STATION_VARS {
+            assert!(crate::engine::msg::var_raw(&base[0], a).is_some() && crate::engine::msg::var_raw(&base[0], b).is_some());
+            assert!(lo32_var(a) && lo32_var(b));
+        }
     }
 }

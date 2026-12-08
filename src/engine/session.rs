@@ -421,6 +421,9 @@ const ST_POST_SUDDEN_DEATH: [u64; 2] = [0x9d35_6995_6c5e_79a0, 0xf09c_446f_72b8_
 const EV_SD_ROUND_OVER: [u64; 2] = [0x086e_4889_749a_9aa4, 0x46dd_ece9_1562_f5d4];
 const EV_SD_ENTER: u64 = 0xe283_ccf7_d47e_142b;
 const EV_SD_CALLED: u64 = 0x0ae9_dc18_2d5a_c591;
+/// The overtime round being played (1, 2, ...; 0 outside overtime), set
+/// with sudden_death_new_round_enter (native private 2026-12-08).
+const VAR_OT_ROUND: u64 = 0x06cb_b12f_de97_0676;
 /// Native sits in sudden_death_new_round this long before the team-room walk.
 const SD_NEW_ROUND_SECS: f32 = 5.0;
 /// From a public match's return to lobby to the session's end.
@@ -939,7 +942,10 @@ impl Arena {
         self.at(l + 1, Act::Flag(VAR_ROUND_BEGUN, 0));
         self.at(l + 1, Act::Flag(VAR_LAUNCH_GATES, 0));
         self.at(l + 2, Act::State(ST_GOAL[5]));
-        let secs = self.rules.start_count();
+        // Round 1: Start was the teams saying they are ready, so no ROUND
+        // WAIT TIME (59 s by default) here, only the short round_start count
+        // a public round has. The rounds after it wait the rule's time.
+        let secs = HOLD_SECS;
         self.at(l + 2, Act::Countdown(secs));
         let e = l + 2 + (secs * frame_hz() as f32) as u64;
         // Start cleared round_begun (and shut the gates); public sets the
@@ -952,7 +958,20 @@ impl Arena {
         self.at(e + 1, Act::Flag(VAR_ROUND_BEGUN, 1));
         self.at(e + 2, Act::State(ST_PRE_LAUNCH_ENTER));
         self.at(e + 2, ev(EV_RESTART_DISC, MOD_MATCH));
-        self.schedule_launch(e + 3, (EV_LIGHT_WHITE, EV_FX_WHITE));
+        let fx = self.first_launch_fx();
+        self.schedule_launch(e + 3, fx);
+    }
+
+    /// The disc's light for a match's first launch: the DISC LOCATION rule's
+    /// side. Native (private, 2026-12-08, DISC LOCATION set to orange's
+    /// side): orange light with blue's effect, and players saw a blue disc.
+    /// The blue side is taken as its mirror (an orange disc).
+    fn first_launch_fx(&self) -> (u64, u64) {
+        match self.flag(VAR_DISC_SPAWN) {
+            Some(1) => (EV_LIGHT_ORANGE, EV_FX_BLUE),
+            Some(0) => (EV_LIGHT_BLUE, EV_FX_ORANGE),
+            _ => (EV_LIGHT_WHITE, EV_FX_WHITE),
+        }
     }
 
     /// Private restart button, as native sequenced it.
@@ -1157,9 +1176,9 @@ impl Arena {
         self.at(e - frame_hz() / 2, Act::Flag(VAR_HOLD, 0));
         self.at(e, Act::State(ST_PRE_LAUNCH_ENTER));
         self.at(e, ev(EV_RESTART_DISC));
-        // The disc goes to the team that conceded; native lit it orange after
-        // blue scored. The blue pair is unrecorded, so white stands in.
-        let fx = if blue_scored { (EV_LIGHT_ORANGE, EV_FX_ORANGE) } else { (EV_LIGHT_WHITE, EV_FX_WHITE) };
+        // The disc goes to the team that conceded, lit in its colour
+        // (native: orange after blue scored, blue after orange scored).
+        let fx = if blue_scored { (EV_LIGHT_ORANGE, EV_FX_ORANGE) } else { (EV_LIGHT_BLUE, EV_FX_BLUE) };
         self.schedule_launch(e + 1, fx);
     }
 
@@ -1191,15 +1210,20 @@ impl Arena {
     ///   +9.5 s pre_launch, "overtime round N" (MP_ANNOUNCER_OT_ROUND_N)
     ///   +10.5 s disc restart, round_start, the usual 15 s launch, play.
     /// The next goal wins (`end_round` then goes through post_sudden_death).
-    /// A scoreless overtime round (public: the 2:00 clock) goes again with
-    /// the next "overtime round" call. Private has no clock: it stays at 0:00.
+    /// A scoreless overtime round (its own 2:00 clock, private too) goes
+    /// again (native private 2026-12-08, t = time up): round_over_enter,
+    /// not playing, the sudden death call; +1 fr sudden_death_new_round with
+    /// the overtime round var, hold; +2 fr its update, the clock back to
+    /// 2:00, 5 s; then the same walk and "overtime round N". No
+    /// pre_sudden_death or draw the second time. The overtime round var
+    /// is 1, 2, ... from sudden_death_new_round_enter, 0 again after.
     fn start_sudden_death(&mut self, f: u64) {
         let rules = super::msg::arena_public();
         let ev = |s| Act::Event(s, MOD_MATCH, FILTER_ALL);
         let say = |s| Act::Event(s, MOD_ANNOUNCER, FILTER_ALL_ALT);
         self.schedule.clear();
         self.soon.clear();
-        self.overtime = true;
+        let again = std::mem::replace(&mut self.overtime, true);
         self.ot_rounds += 1;
         self.round_live = true;
         self.goals_armed = false;
@@ -1209,30 +1233,40 @@ impl Arena {
         self.disc_owner = u32::MAX;
         self.holder_state = None;
         self.tracker.reset();
-        self.clock = if self.private { 0.0 } else { rules.sd_round_secs };
-        if !self.private {
-            self.round_clock = self.clock;
-        }
+        // The clock shows 2:00 (stopped) until the overtime round's launch.
+        self.clock = rules.sd_round_secs;
+        self.round_clock = self.clock;
         self.at(f, Act::State(ST_MATCH_END[0]));
         self.at(f, Act::Flag(VAR_NOT_PLAYING, 1));
+        // The disc spawns at centre; the walk below takes it there.
         self.at(f, Act::Flag(VAR_DISC_SPAWN, 2));
         self.at(f, Act::Flag(VAR_LAUNCH_GATES, 0));
-        for e in EV_SD_ROUND_OVER {
-            self.at(f, ev(e));
+        let n = if again {
+            self.at(f, ev(EV_SD_CALLED));
+            f
+        } else {
+            for e in EV_SD_ROUND_OVER {
+                self.at(f, ev(e));
+            }
+            self.at(f + 1, Act::State(ST_PRE_SUDDEN_DEATH[0]));
+            self.at(f + 1, Act::Flag(VAR_SUDDEN_DEATH, 1));
+            self.at(f + 1, Act::Flag(VAR_HOLD, 1));
+            self.at(f + 1, ev(EV_SD_ENTER));
+            self.at(f + 1, Act::State(ST_PRE_SUDDEN_DEATH[1]));
+            let draw = ["A", "B", "C", "D", "E", "F"][rand::random::<usize>() % 6];
+            self.at(f + 1, say(crate::sns::symbol(&format!("MP_ANNOUNCER_0100{draw}_DRAW"))));
+            self.at(f + 1, ev(EV_SD_CALLED));
+            f + 1
+        };
+        self.at(n + 1, Act::State(ST_SD_NEW_ROUND[0]));
+        self.at(n + 1, Act::Var(VAR_OT_ROUND, Val::Lo32(self.ot_rounds)));
+        if again {
+            self.at(n + 1, Act::Flag(VAR_HOLD, 1));
         }
-        self.at(f + 1, Act::State(ST_PRE_SUDDEN_DEATH[0]));
-        self.at(f + 1, Act::Flag(VAR_SUDDEN_DEATH, 1));
-        self.at(f + 1, Act::Flag(VAR_HOLD, 1));
-        self.at(f + 1, ev(EV_SD_ENTER));
-        self.at(f + 1, Act::State(ST_PRE_SUDDEN_DEATH[1]));
-        let draw = ["A", "B", "C", "D", "E", "F"][rand::random::<usize>() % 6];
-        self.at(f + 1, say(crate::sns::symbol(&format!("MP_ANNOUNCER_0100{draw}_DRAW"))));
-        self.at(f + 1, ev(EV_SD_CALLED));
-        self.at(f + 2, Act::State(ST_SD_NEW_ROUND[0]));
-        self.at(f + 3, Act::State(ST_SD_NEW_ROUND[1]));
-        self.at(f + 3, Act::Countdown(SD_NEW_ROUND_SECS));
+        self.at(n + 2, Act::State(ST_SD_NEW_ROUND[1]));
+        self.at(n + 2, Act::Countdown(SD_NEW_ROUND_SECS));
         // Then everyone goes back to the launchers, as after a goal.
-        let c = f + 3 + (SD_NEW_ROUND_SECS * frame_hz() as f32) as u64;
+        let c = n + 2 + (SD_NEW_ROUND_SECS * frame_hz() as f32) as u64;
         self.at(c, ev(EV_ROUND_RESTART));
         self.at(c, ev(EV_ROUND_START));
         self.at(c + 1, Act::Flag(VAR_LAUNCH_GATES, 0));
@@ -1262,6 +1296,7 @@ impl Arena {
         self.at(f + 1, Act::State(ST_POST_SUDDEN_DEATH[0]));
         self.at(f + 2, Act::State(ST_POST_SUDDEN_DEATH[1]));
         self.at(f + 2, Act::Flag(VAR_SUDDEN_DEATH, 0));
+        self.at(f + 2, Act::Var(VAR_OT_ROUND, Val::Lo32(0)));
         f + 3
     }
 
@@ -1279,7 +1314,8 @@ impl Arena {
             std::cmp::Ordering::Less => self.red_rounds += 1,
             std::cmp::Ordering::Equal => {}
         }
-        let need = self.total_rounds / 2 + 1;
+        // Native: with a round count of 2, one round won ended the match.
+        let need = self.total_rounds.div_ceil(2).max(1);
         let majority = self.rules.best_of() && (self.blue_rounds >= need || self.red_rounds >= need);
         let decided = majority || self.rounds_played + 1 >= self.total_rounds;
         self.set_flag(VAR_MERCY_WIN, u8::from(mercy));
@@ -1393,9 +1429,19 @@ impl Arena {
         self.at(f + 1, Act::Countdown(15.0));
         self.at(f + hold, Act::Flag(VAR_CELEBRATION, 1));
         self.at(f + hold + 3 * frame_hz(), Act::Countdown(10.0));
+        self.at(f + hold + 3 * frame_hz() + 3, Act::Flag(VAR_POST_MATCH, 1));
         self.at(f + hold + 13 * frame_hz() + 1, Act::Countdown(15.0));
         for (i, (at, st)) in steps.iter().zip(ST_MATCH_END).enumerate() {
+            // A private match stays in personal stats (its podium up, the
+            // count running on below zero) until Lobby is pressed (native
+            // 2026-12-08: 40 s on); ours moved on at 43 s and the podium went.
+            if i == 6 && self.private {
+                break;
+            }
             self.at(f + at, Act::State(st));
+            if i == 6 {
+                self.at(f + at, Act::Flag(VAR_POST_MATCH, 0));
+            }
             let e = match i {
                 0 => Some(EV_MATCH_OVER),
                 2 => Some(EV_TELEPORT_CELEBRATION),
@@ -1560,6 +1606,8 @@ pub struct Session {
     relay_flush_at: Option<Instant>,
     /// When the last server frame went out.
     last_frame_at: Option<Instant>,
+    /// Social lobby: the gear show goes out again next frame (native).
+    lobby_gear_show_again: bool,
     /// When everyone's pings next go out, and the link log next runs.
     pings_at: Instant,
     links_at: Instant,
@@ -1704,6 +1752,8 @@ const LOADOUT_SAVE_DELAY: Duration = Duration::from_millis(1500);
 /// in our match, so these are only sent while they are here.
 const LOADOUT_RESAVES: [Duration; 2] = [Duration::from_secs(20), Duration::from_secs(40)];
 /// A loadout number this soon after a team change belongs to the change.
+/// The social lobby's gear handles, in native's order (2026-12-08).
+const LOBBY_GEAR_HANDLES: [u16; 2] = [0x47, 0x46];
 const TEAM_LOADOUT_WINDOW: Duration = Duration::from_secs(2);
 /// A player who comes back to the same match within this gets their team and
 /// their stats back.
@@ -1899,6 +1949,7 @@ impl Session {
             relay_hold: None,
             relay_flush_at: None,
             last_frame_at: None,
+            lobby_gear_show_again: false,
             pings_at: Instant::now() + PINGS_EVERY,
             links_at: Instant::now() + LINKS_EVERY,
             frame_repeats: 0,
@@ -2127,6 +2178,12 @@ impl Session {
 
     fn send_gear(&mut self, from: SocketAddr, o: super::gear::Out) {
         use super::gear::To;
+        let o = self.gear.finish(o);
+        // A gear station's bit cleared (the gun put back, or the player
+        // gone): native's level script shows the station's gun again.
+        if self.social && o.ty == super::gear::SET_BITS && o.body.len() == 8 && o.body[0] & 1 == 0 {
+            self.props.station_freed(u32::from_le_bytes(o.body[4..8].try_into().expect("4")));
+        }
         match o.to {
             To::Sender => self.reliable_to(from, o.ty, &o.body),
             To::Others => self.relay_reliable(from, o.ty, &o.body, false),
@@ -2340,14 +2397,14 @@ impl Session {
                     p.jersey = Some(n);
                 }
                 self.relay_reliable(from, ty, d, false);
-                // Social lobby: older clients sent it on walking out of the
-                // combat area. It also follows a team change (the team orbs,
-                // inside the area), and clients with the area-leave event
-                // report walking out with that: freeing the stations here took
-                // the player's gun as they picked a team.
+                // Social lobby: native frees a player's stations on the first
+                // one after their area-leave event (or on any, for clients
+                // without the area events). It also follows a team change
+                // (the team orbs, inside the area): freeing the stations then
+                // took the player's gun as they picked a team.
                 let team_change = self.peers.get(&from).and_then(|p| p.team_changed_at).is_some_and(|t| t.elapsed() < TEAM_LOADOUT_WINDOW);
-                if self.social && !team_change && !self.gear.sends_area_events(from) {
-                    for o in self.gear.left_area(from) {
+                if self.social && !team_change {
+                    for o in self.gear.loadout_number(from) {
                         self.send_gear(from, o);
                     }
                 }
@@ -2517,9 +2574,17 @@ impl Session {
     /// Whether team-only voice is on for this match right now: public
     /// matches follow the host's `team_only_voice_public`, private ones the
     /// RULES screen (starting from `team_only_voice_private`). It holds
-    /// through every round and opens to everyone once the match is over.
+    /// from the match's start through every round; before it (waiting for
+    /// players, a public match's pre-match count) and once the match is over
+    /// everyone hears everyone.
     fn team_only_voice(&self) -> bool {
+        let before = match self.arena.phase {
+            Phase::Waiting => true,
+            Phase::Countdown => !self.arena.private,
+            _ => false,
+        };
         self.arena_level
+            && !before
             && self.arena.phase != Phase::Over
             && if self.arena.private { self.arena.rules.team_only_voice() } else { super::msg::arena_public().team_voice }
     }
@@ -4229,6 +4294,9 @@ impl Session {
             }
         }
         self.replicate();
+        if std::mem::take(&mut self.lobby_gear_show_again) {
+            self.lobby_gear_show();
+        }
         // The lobby objects nobody owns, ten times a second (native: 45; they
         // do not move here, so less is enough).
         // The Fury, while it flies, goes out 40 times a second.
@@ -4300,6 +4368,16 @@ impl Session {
     }
 
     /// Carry out what the combat mode asked for.
+    /// The social lobby's gear show (`EV_GEAR_SHOW` on its gear handles).
+    fn lobby_gear_show(&mut self) {
+        for h in LOBBY_GEAR_HANDLES {
+            let ev = component_event(super::combat::EV_GEAR_SHOW, super::combat::OBJECT_MODULE, h, FILTER_ALL_ALT);
+            for a in self.joined() {
+                self.reliable_to(a, COMPONENT_EVENT, &ev);
+            }
+        }
+    }
+
     fn combat_outs(&mut self, outs: Vec<super::combat::Out>) {
         for o in outs {
             match o {
@@ -4669,7 +4747,8 @@ impl Session {
         let running = if a.private {
             // Goal stops time off: the clock keeps going through the goal
             // celebration and relaunch.
-            a.round_live && !a.overtime && (in_play || (!a.rules.goal_stops_time() && matches!(a.phase, Phase::Goal | Phase::Launch)))
+            // Overtime runs its own 2:00 clock while in play.
+            a.round_live && (in_play || (!a.overtime && !a.rules.goal_stops_time() && matches!(a.phase, Phase::Goal | Phase::Launch)))
         } else {
             in_play
         };
@@ -4684,11 +4763,13 @@ impl Session {
                 } else if !a.private {
                     info!(blue = a.blue, orange = a.red, "match over");
                     a.end_match(f);
-                } else if a.blue == a.red && a.rules.overtime() {
+                } else if a.blue == a.red && (a.overtime || a.rules.overtime(a.rounds_played + 1 >= a.total_rounds)) {
                     // Tied: the draw and overtime calls, everyone back to the
                     // launchers, then a launch; the next goal wins the round.
+                    // A scoreless overtime round goes again.
+                    let again = a.overtime;
                     a.start_sudden_death(f);
-                    info!(score = a.blue, "time up, tied: overtime");
+                    info!(score = a.blue, again, "time up, tied: overtime");
                 } else {
                     info!(blue = a.blue, orange = a.red, "time up: round over");
                     a.end_round(f, false);
@@ -5386,7 +5467,7 @@ impl Session {
             let v = v
                 .iter()
                 .map(|&(h, x)| {
-                    if super::props::LO32_VARS.contains(&h) {
+                    if super::props::lo32_var(h) {
                         (h, (var_raw(&base[0], h).unwrap_or(0) & !0xffff_ffff) | (x & 0xffff_ffff))
                     } else {
                         (h, x)
@@ -5887,7 +5968,24 @@ impl Session {
             if d.len() == 24 && filter == FILTER_ALL_ALT {
                 self.relay_reliable(from, COMPONENT_EVENT, d, false);
             }
+            // A client's gear went active (native lobby 2026-12-08): the
+            // server shows the gear on 0x47 and 0x46, that frame and the next,
+            // as in matches. Ours sent it only in matches.
+            if sym == super::combat::EV_GEAR_ACTIVE {
+                self.lobby_gear_show();
+                self.lobby_gear_show_again = true;
+            }
             return;
+        }
+        // Arena too (native private match, 2026-12-08): a client's filter-13
+        // events go to the others byte for byte. A launch tube a player fires
+        // (`0x7e0e1c8017a3e6be` on the tube's handle) is one: ours dropped it,
+        // so only that player saw the tube move. The celebration arrival
+        // (`EV_CLIENT_AT_CELEBRATION`) is the other native relayed; the
+        // terminal's buttons are filter 5 and stay the server's.
+        let filter = if d.len() >= 20 { u16::from_le_bytes([d[18], d[19]]) } else { 0 };
+        if d.len() == 24 && filter == FILTER_ALL_ALT {
+            self.relay_reliable(from, COMPONENT_EVENT, d, false);
         }
         if !self.arena.private {
             return;
@@ -5916,6 +6014,7 @@ impl Session {
                     return;
                 }
                 self.arena.ready[i] = true;
+                self.forward_press(from, sym);
                 self.arena.set_var(if i == 0 { VAR_BLUE_READY } else { VAR_ORANGE_READY }, Val::Lo8(1));
                 info!(%from, team, button = format_args!("{sym:#018x}"), "private match: team ready");
                 self.check_team_requests();
@@ -5927,21 +6026,42 @@ impl Session {
                 self.arena.private_restart(self.arena.tick, true);
             }
             EV_CLIENT_AT_CELEBRATION => debug!(%from, "client reached the post-match celebration"),
-            // Lobby: only this player leaves (`nevt_return_to_lobby`).
+            // Lobby after the match (native 2026-12-08): everyone is sent
+            // back, the match waits to return, the podium goes. Before the
+            // end, only the presser leaves (`nevt_return_to_lobby`).
             BTN_LOBBY => {
-                info!(%from, "private match: player returns to the lobby");
                 let ev = component_event(EV_RETURN_TO_LOBBY, MOD_MATCH, self.handles.for_module(MOD_MATCH), FILTER_ALL);
-                self.reliable_to(from, COMPONENT_EVENT, &ev);
+                if self.arena.phase == Phase::Over {
+                    info!(%from, "private match: Lobby pressed, everyone returns");
+                    self.relay_reliable(from, COMPONENT_EVENT, &ev, true);
+                    let f = self.arena.tick;
+                    self.arena.at(f, Act::State(ST_MATCH_END[6]));
+                    self.arena.at(f, Act::Flag(VAR_POST_MATCH, 0));
+                } else {
+                    info!(%from, "private match: player returns to the lobby");
+                    self.reliable_to(from, COMPONENT_EVENT, &ev);
+                }
             }
             BTN_RESTART_ORANGE | BTN_RESTART_BLUE => {
                 let Some(i) = side else { return };
                 self.arena.restart_req[i] = true;
+                self.forward_press(from, sym);
                 self.arena.set_var(if i == 0 { VAR_BLUE_RESTART_REQUEST } else { VAR_ORANGE_RESTART_REQUEST }, Val::Lo8(1));
                 info!(%from, team, button = format_args!("{sym:#018x}"), "private match: restart requested");
                 self.check_team_requests();
             }
             _ => info!(%from, sym = format_args!("{sym:#018x}"), "unknown terminal button"),
         }
+    }
+
+    /// A team's READY or RESTART press, on to every other player (native
+    /// private arena, 2026-12-08: the button's own event on the match
+    /// module, a frame later, to all but the presser; a repeated RESTART
+    /// too). Ours only set the request var, so the other team's terminal
+    /// never showed that a restart was asked for.
+    fn forward_press(&mut self, from: SocketAddr, sym: u64) {
+        let ev = component_event(sym, MOD_MATCH, self.handles.for_module(MOD_MATCH), FILTER_ALL);
+        self.relay_reliable(from, COMPONENT_EVENT, &ev, false);
     }
 
     /// Run a ready or restart once every team with players has asked (an
@@ -6029,6 +6149,8 @@ impl Session {
         // full set (the baseline's) never lifts it: they could not stun until
         // the next goal's relaunch. Lift it with a tracked value.
         self.arena.set_flag(VAR_HOLD, 0);
+        // A rematch from the podium: the post-match flag the same way.
+        self.arena.set_flag(VAR_POST_MATCH, 0);
         // The restart reloads the match in every game: the roster (teams,
         // team slots) again.
         self.roster_dirty = true;
@@ -6071,9 +6193,23 @@ impl Session {
             debug!(%from, slot, old, want, "team change refused");
             old
         };
-        self.reliable_to(from, ASSIGN_TEAM_RESPONSE, &[team, 2]);
+        let reply = self.assign_team_reply(from, team);
+        self.reliable_to(from, ASSIGN_TEAM_RESPONSE, &reply);
         if team != old {
             self.publish_owner_state();
+        }
+    }
+
+    /// `SR15NetUserAssignTeamResponse`: the team with the player's team slot
+    /// (their scoreboard row) above it, `team | team_slot << 3`, then 2.
+    /// Native (private arena, 2026-12-08): 09 onto orange's second row, 00
+    /// onto an empty blue, 08 onto blue's second row, 01 onto an empty orange.
+    fn assign_team_reply(&self, who: SocketAddr, team: u8) -> [u8; 2] {
+        let row = self.peers.get(&who).map_or(0, |p| p.team_slot);
+        if matches!(team, TEAM_BLUE | TEAM_ORANGE) && row < 32 {
+            [team | (row as u8) << 3, 2]
+        } else {
+            [team, 2]
         }
     }
 }
@@ -6099,9 +6235,12 @@ impl Session {
     /// slot: left past them, a player was missing from the scoreboard for
     /// the rest of the match even after the team shrank.
     fn compact_team_slots(&mut self) {
-        // Every team's players on team slots 0, 1, 2... in their current
-        // order: no two share a spawn point or a scoreboard row, and no gap
-        // is left by a player who left.
+        // No two players of a team on one team slot (one spawn point, one
+        // scoreboard row). A player who has a slot of their own keeps it:
+        // renumbering everyone after a team switch moved the others' rows
+        // with no team change for them, and names went missing from the
+        // scoreboard. Only a second player on a slot, or one past the fifth,
+        // takes the lowest free one.
         for team in [TEAM_BLUE, TEAM_ORANGE] {
             let mut on: Vec<(u16, usize, SocketAddr)> = self
                 .peers
@@ -6110,13 +6249,26 @@ impl Session {
                 .map(|(a, p)| (p.team_slot, p.slot.unwrap_or(usize::MAX), *a))
                 .collect();
             on.sort();
-            for (want, (old, _, a)) in on.into_iter().enumerate() {
-                let want = want as u16;
-                if old != want
-                    && let Some(p) = self.peers.get_mut(&a)
-                {
-                    debug!(addr = %a, team, from = old, to = want, "team slot renumbered");
-                    p.team_slot = want;
+            let mut kept: Vec<u16> = Vec::new();
+            let mut moving = Vec::new();
+            for (ts, _, a) in on {
+                if ts < TEAM_SPAWNS && !kept.contains(&ts) {
+                    kept.push(ts);
+                } else {
+                    moving.push((ts, a));
+                }
+            }
+            for (old, a) in moving {
+                let free = (0..).find(|s| !kept.contains(s)).unwrap_or(0);
+                // Past the fifth with no row free under it: stays put.
+                if old >= TEAM_SPAWNS && free >= TEAM_SPAWNS && !kept.contains(&old) {
+                    kept.push(old);
+                    continue;
+                }
+                kept.push(free);
+                if let Some(p) = self.peers.get_mut(&a) {
+                    debug!(addr = %a, team, from = old, to = free, "team slot moved");
+                    p.team_slot = free;
                 }
             }
         }
@@ -6160,7 +6312,8 @@ impl Session {
             && self.team_ok(addr, d.team)
         {
             self.move_team(addr, slot, team, d.team);
-            self.reliable_to(addr, ASSIGN_TEAM_RESPONSE, &[d.team, 2]);
+            let reply = self.assign_team_reply(addr, d.team);
+            self.reliable_to(addr, ASSIGN_TEAM_RESPONSE, &reply);
             self.publish_owner_state();
             info!(%addr, slot, team = d.team, "rejoined: back on their old team");
         }
@@ -6575,35 +6728,39 @@ mod server_mute_tests {
         }
         let heard = |s: &Session, at: SocketAddr| s.peers[&at].t.queued_mailbox.iter().filter(|m| m.0 == VOIP).count();
         s.arena.rules.set(rules::ROW_TEAM_VOICE, 1);
+        // Before the match everyone hears everyone.
+        s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
+        assert_eq!((heard(&s, b), heard(&s, c)), (1, 1), "before the match: everyone");
+        s.arena.phase = Phase::Playing;
         assert!(s.team_only_voice());
         s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
-        assert_eq!((heard(&s, b), heard(&s, c)), (1, 0), "teammate only");
+        assert_eq!((heard(&s, b), heard(&s, c)), (2, 1), "teammate only");
 
         s.arena.phase = Phase::Goal; // between rounds of a best of 3
         s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
-        assert_eq!((heard(&s, b), heard(&s, c)), (2, 0), "still team-only between rounds");
+        assert_eq!((heard(&s, b), heard(&s, c)), (3, 1), "still team-only between rounds");
 
         s.arena.end_match(1000);
         s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
-        assert_eq!((heard(&s, b), heard(&s, c)), (3, 1), "match over: everyone");
+        assert_eq!((heard(&s, b), heard(&s, c)), (4, 2), "match over: everyone");
 
         // A player on the heard-by-all list reaches the other team too.
         s.arena.phase = Phase::Playing;
         s.peers.get_mut(&a).unwrap().xpid = Some([4, 30583]);
         set_heard_by_all("OVR_ORG-30583", true);
         s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
-        assert_eq!((heard(&s, b), heard(&s, c)), (4, 2), "heard by all");
+        assert_eq!((heard(&s, b), heard(&s, c)), (5, 3), "heard by all");
         set_heard_by_all("OVR_ORG-30583", false);
         s.on_mailbox(a, VOIP, 0, &[1, 2, 3]);
-        assert_eq!((heard(&s, b), heard(&s, c)), (5, 2), "back to team-only");
+        assert_eq!((heard(&s, b), heard(&s, c)), (6, 3), "back to team-only");
 
         s.arena.rules.set(rules::ROW_TEAM_VOICE, 0);
         s.on_mailbox(c, VOIP, 0, &[1, 2, 3]);
-        assert_eq!((heard(&s, a), heard(&s, b)), (1, 6), "rule off: everyone");
+        assert_eq!((heard(&s, a), heard(&s, b)), (1, 7), "rule off: everyone");
     }
 
-    /// However team slots got there, each team's players end on 0, 1, 2...
-    /// with no two on one spawn point.
+    /// However team slots got there, no two of a team's players end on one
+    /// spawn point, and all are on one of the five.
     #[test]
     fn team_slots_are_unique_and_in_order() {
         let info = SessionInfo { lobby: Uuid::nil(), mode: MODE_ARENA_PRIVATE, level: LEVEL_ARENA };
@@ -6619,8 +6776,31 @@ mod server_mute_tests {
         for team in [TEAM_BLUE, TEAM_ORANGE] {
             let mut ts: Vec<u16> = s.peers.values().filter(|p| p.team == team).map(|p| p.team_slot).collect();
             ts.sort();
-            assert_eq!(ts, (0..ts.len() as u16).collect::<Vec<_>>(), "team {team}");
+            ts.dedup();
+            assert_eq!(ts.len(), s.peers.values().filter(|p| p.team == team).count(), "team {team}");
+            assert!(ts.iter().all(|&t| t < TEAM_SPAWNS), "team {team}");
         }
+    }
+
+    /// A player switching teams leaves the others' team slots (their
+    /// scoreboard rows) as they were; the switcher takes a free one.
+    #[test]
+    fn a_team_switch_moves_only_the_switcher() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: MODE_ARENA_PRIVATE, level: LEVEL_ARENA };
+        let mut s = Session::new(info, 1);
+        for (n, team, ts) in [(1u16, TEAM_BLUE, 0u16), (2, TEAM_BLUE, 1), (3, TEAM_BLUE, 2), (4, TEAM_ORANGE, 0)] {
+            let mut p = joined_peer(Uuid::from_u128(n.into()));
+            p.team = team;
+            p.team_slot = ts;
+            p.slot = Some(n.into());
+            s.peers.insert(format!("10.0.0.{n}:1").parse().unwrap(), p);
+        }
+        let addr = |i: u8| format!("10.0.0.{i}:1").parse::<SocketAddr>().unwrap();
+        s.move_team(addr(1), 1, TEAM_BLUE, TEAM_ORANGE);
+        s.compact_team_slots();
+        let p = |i: u8| (s.peers[&addr(i)].team, s.peers[&addr(i)].team_slot);
+        assert_eq!(p(1), (TEAM_ORANGE, 1));
+        assert_eq!((p(2), p(3), p(4)), ((TEAM_BLUE, 1), (TEAM_BLUE, 2), (TEAM_ORANGE, 0)));
     }
 
     /// A restart after a round ended under the cease fire lifts it, so
@@ -6660,7 +6840,9 @@ mod server_mute_tests {
         let info = SessionInfo { lobby: Uuid::nil(), mode: MODE_ARENA_PRIVATE, level: LEVEL_ARENA };
         let mut s = Session::new(info, 1);
         assert!(s.arena.private && s.arena.phase == Phase::Waiting);
-        assert!(s.team_only_voice());
+        assert!(!s.team_only_voice(), "open to everyone before the match");
+        s.arena.phase = Phase::Countdown;
+        assert!(s.team_only_voice(), "on once Start was pressed");
         let a: SocketAddr = "10.0.0.1:1".parse().unwrap();
         s.peers.insert(a, joined_peer(Uuid::from_u128(1)));
         let mut press = vec![0u8; 24];
@@ -6827,7 +7009,7 @@ mod server_mute_tests {
         }
         s.compact_team_slots();
         let slot = |i: u8| s.peers[&format!("10.0.0.{i}:1").parse::<SocketAddr>().unwrap()].team_slot;
-        assert_eq!((slot(1), slot(2), slot(3), slot(4)), (0, 1, 2, 3));
+        assert_eq!((slot(1), slot(2), slot(3), slot(4)), (0, 2, 1, 3));
     }
 
     /// Players past a team's five spawn points share them (the game has
@@ -7279,16 +7461,35 @@ mod arena_end_tests {
     /// Public, time up tied: sudden death. pre_sudden_death with the
     /// overtime call, a 2:00 clock, `sudden_death_active` on, then the launch;
     /// a scoreless one goes again through post_sudden_death; a goal ends it.
-        /// Private, time up tied with OVERTIME on: the same calls and relaunch
-    /// as public, but no clock: it stays at 0:00.
+    /// Private, time up tied with OVERTIME on (native 2026-12-08): the same
+    /// calls and relaunch as public, on a 2:00 clock. A scoreless overtime
+    /// round goes again straight to sudden_death_new_round (no
+    /// pre_sudden_death or draw), the overtime round var 1 then 2. With a
+    /// round count of 2, the overtime goal's round win ends the match.
     #[test]
-    fn private_tied_overtime_relaunches_without_a_clock() {
+    fn private_tied_overtime_runs_a_clock_and_repeats() {
+        let states = |a: &Arena| -> Vec<u64> { a.schedule.iter().filter_map(|(_, x)| match x { Act::State(s) => Some(*s), _ => None }).collect() };
+        let ot_round = |a: &Arena| a.schedule.iter().find_map(|(t, x)| match x { Act::Var(k, Val::Lo32(n)) if *k == VAR_OT_ROUND => Some((*t, *n)), _ => None });
         let mut a = Arena::new(1, true);
+        a.total_rounds = 2;
         a.start_sudden_death(1000);
         assert!(a.overtime);
-        assert_eq!(a.clock, 0.0);
+        assert_eq!(a.clock, 120.0);
+        assert_eq!(&states(&a)[..5], &[ST_MATCH_END[0], ST_PRE_SUDDEN_DEATH[0], ST_PRE_SUDDEN_DEATH[1], ST_SD_NEW_ROUND[0], ST_SD_NEW_ROUND[1]]);
+        assert_eq!(ot_round(&a), Some((1002, 1)));
         assert!(a.schedule.iter().any(|(_, x)| matches!(x, Act::Event(s, _, _) if *s == EV_ROUND_RESTART)));
         assert!(a.schedule.iter().any(|(_, x)| matches!(x, Act::State(s) if *s == ST_PRE_LAUNCH_ENTER)));
+        a.clock = 0.0;
+        a.start_sudden_death(50_000);
+        assert_eq!(a.clock, 120.0);
+        assert_eq!(&states(&a)[..3], &[ST_MATCH_END[0], ST_SD_NEW_ROUND[0], ST_SD_NEW_ROUND[1]]);
+        assert_eq!(ot_round(&a), Some((50_001, 2)));
+        assert!(a.schedule.iter().any(|(t, x)| *t == 50_000 && matches!(x, Act::Event(s, _, _) if *s == EV_SD_CALLED)));
+        assert!(!a.schedule.iter().any(|(_, x)| matches!(x, Act::Event(s, _, _) if *s == EV_SD_ENTER)));
+        a.red = 2;
+        a.end_round(90_000, false);
+        assert_eq!(a.phase, Phase::Over, "one round of two won ends it");
+        assert!(a.schedule.iter().any(|(_, x)| matches!(x, Act::Var(k, Val::Lo32(0)) if *k == VAR_OT_ROUND)));
     }
 
     /// Time up with the disc out of the goals: it stays free (grabs and the

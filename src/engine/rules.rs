@@ -49,8 +49,9 @@ pub const VAR_ROUND_TIME: u64 = 0x5b74_8a2b_4792_dd2d;
 /// s0 latch native sets the first time the disc spawn rule is changed.
 pub const VAR_SPAWN_CHANGED: u64 = 0xd389_fa29_81d5_124c;
 pub const ROW_START_COUNT: usize = 10;
-/// "GOALIE PING ADV" (row 1.1, default off).
-pub const ROW_GOALIE_PING: usize = 5;
+/// "GOALIE PING ADV" (row 5.1, default off; the screen's last row,
+/// native 2026-12-08).
+pub const ROW_GOALIE_PING: usize = 21;
 /// "ROUND COUNT" (row 2.0, default 3).
 pub const ROW_ROUND_COUNT: usize = 8;
 /// `net_catapult_time`: the launch-tube count.
@@ -63,13 +64,15 @@ pub const ROW_MERCY_MARGIN: usize = 17;
 /// `net_respawn_time` (row 1.2): seconds after a goal before players are
 /// sent back to their team rooms.
 pub const ROW_RESPAWN_TIME: usize = 6;
-/// `overtime` (row 3.2): 0 off; otherwise a tied round plays on to the
-/// next goal.
+/// `overtime` (row 3.2): when a round tied at time up goes to overtime.
+/// 0 (the default) every round, 1 ("MATCH END") only the round that ends
+/// the match, 2 never (native 2026-12-08: at 0 a tied first round of two
+/// went to overtime; at 1 a tied second round of four did not).
 pub const ROW_OVERTIME: usize = 14;
-/// Row 5.1 "GOAL STOPS TIME" (bool, default off): the game clock stops
-/// after a goal. (It was taken for row 4.2, which players see as TEAM ONLY
-/// VOICE.)
-pub const ROW_GOAL_STOPS_TIME: usize = 21;
+/// Row 1.1 "GOAL STOPS TIME" (bool, default off): the game clock stops
+/// after a goal (the screen shows it under DISC LOCATION, native
+/// 2026-12-08).
+pub const ROW_GOAL_STOPS_TIME: usize = 5;
 pub const ROW_DISC_SPAWN: usize = 4;
 /// Row 2.1 "ROUNDS PLAYED": 1 stops once a team has a majority (best of),
 /// 0 plays every round.
@@ -84,15 +87,15 @@ pub const ROW_DISC_CURVE: usize = 19;
 /// hear only their own team until the match is over.
 pub const ROW_TEAM_VOICE: usize = 18;
 
-/// The names the client's API uses for each row (rows 1.1, 2.3 and 5.1 are
-/// matched to the three remaining names by elimination and panel grouping).
+/// The names the client's API uses for each row (rows 1.1 and 5.1 as the
+/// screen shows them, native 2026-12-08).
 pub const API_NAMES: [&str; 22] = [
     "MINUTES",
     "SECONDS",
     "BLUE SCORE",
     "ORANGE SCORE",
     "DISC LOCATION",
-    "GOALIE PING ADV",
+    "GOAL STOPS TIME",
     "RESPAWN TIME",
     "CATAPULT TIME",
     "ROUND COUNT",
@@ -108,7 +111,7 @@ pub const API_NAMES: [&str; 22] = [
     "TEAM ONLY VOICE",
     "DISC CURVE",
     "SELF-GOALING",
-    "GOAL STOPS TIME",
+    "GOALIE PING ADV",
 ];
 
 /// Body of an API rule set: the rule's row and its new value.
@@ -212,7 +215,6 @@ impl Rules {
             (flag(r, "self_goaling_private"), ROW_SELF_GOALING),
             (flag(server, "goalie_ping_advantage_private"), ROW_GOALIE_PING),
             (flag(server, "team_only_voice_private"), ROW_TEAM_VOICE),
-            (flag(server, "overtime_private"), ROW_OVERTIME),
             (flag(server, "goal_stops_time_private"), ROW_GOAL_STOPS_TIME),
             (flag(server, "carry_points_over_private"), ROW_CARRY_POINTS),
             (flag(server, "standard_chassis_private"), ROW_STANDARD_CHASSIS),
@@ -221,6 +223,10 @@ impl Rules {
             if let Some(on) = v {
                 rules.set(row, i32::from(on));
             }
+        }
+        // On: the screen's default (every tied round); off: never.
+        if let Some(on) = flag(server, "overtime_private") {
+            rules.set(ROW_OVERTIME, if on { 0 } else { 2 });
         }
         rules
     }
@@ -281,8 +287,14 @@ impl Rules {
         self.v[ROW_RESPAWN_TIME] as f32
     }
 
-    pub fn overtime(&self) -> bool {
-        self.v[ROW_OVERTIME] != 0
+    /// Whether a round tied at time up goes to overtime; `last`: the round
+    /// would end the match.
+    pub fn overtime(&self, last: bool) -> bool {
+        match self.v[ROW_OVERTIME] {
+            0 => true,
+            1 => last,
+            _ => false,
+        }
     }
 
     pub fn goal_stops_time(&self) -> bool {
@@ -362,7 +374,7 @@ mod tests {
         host["round_rules"]["point_score_celebration_time_private"] = serde_json::json!(7.0);
         let r = Rules::from_private(&host, &server);
         assert_eq!(r.respawn_secs(), 7.0);
-        assert!(r.overtime());
+        assert!(r.overtime(false));
         assert!(!r.goal_stops_time());
         assert!(r.carry_points());
         assert_eq!((r.v[ROW_STANDARD_CHASSIS], r.v[ROW_DISC_CURVE], r.v[ROW_DISC_SPAWN]), (0, 1, 2));
@@ -373,6 +385,16 @@ mod tests {
         assert_eq!(r.v[ROW_MERCY_MARGIN], 8);
         assert!(!r.self_goaling());
         assert!(r.goalie_ping_advantage());
+        let off = Rules::from_private(&host, &serde_json::json!({"overtime_private": false}));
+        assert!(!off.overtime(true));
+        // The screen's rows (native 2026-12-08): 1.1 GOAL STOPS TIME,
+        // 5.1 GOALIE PING ADV; overtime 0 every round, 1 the last only.
+        assert_eq!(Rules::index(1, 1), Some(ROW_GOAL_STOPS_TIME));
+        assert_eq!(Rules::index(5, 1), Some(ROW_GOALIE_PING));
+        let mut ot = Rules::default();
+        assert!(ot.overtime(false) && ot.overtime(true));
+        ot.set(ROW_OVERTIME, 1);
+        assert!(!ot.overtime(false) && ot.overtime(true));
     }
 
     #[test]
