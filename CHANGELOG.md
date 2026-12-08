@@ -3,7 +3,7 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
-## Unreleased
+## 0.4.8 (2026-12-08)
 
 ### Fixes
 Matched to a native Fission match recording (a server and two clients,
