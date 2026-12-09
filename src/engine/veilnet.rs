@@ -227,7 +227,7 @@ impl VeilNet {
             c.1 = now;
             return;
         }
-        info!(client = %from, "VeilNet: EchoCombat client");
+        debug!(client = %from, "VeilNet: EchoCombat client");
         self.clients.retain(|c| now.duration_since(c.1) < CLIENT_LIFE);
         if self.clients.len() >= MAX_CLIENTS {
             let oldest = self.clients.iter().enumerate().min_by_key(|(_, c)| c.1).map(|(i, _)| i).expect("full");

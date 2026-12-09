@@ -280,18 +280,45 @@ const FISSION_PAYLOAD_EVENTS: [(u16, u64); 2] = [(58, 0x08c9_92f5_e37f_6056), (6
 /// and the vars, and the payload never blew up.
 const FISSION_PAYLOAD_HOME: u64 = 0x4ea8_7836_8609_da77;
 const FISSION_TOGGLE: u64 = 0x8099_0d12_aec2_bcda;
+include!("data/combat_station_vars.rs");
+
+/// Gear stands (native Fission server recording, 2026-12-08): each stand has
+/// two replicated vars, 1.0 while its gun is on it. The client's events on
+/// the stand's handle drive them (A: 9e takes, 9f puts back; B: GUN_TAKEN
+/// takes, its +1 puts back), and the stand's SetBits bit cleared frees both.
+/// Without them nobody saw anyone else's guns in a match.
+const STAND_A_TAKEN: u64 = 0xfbc0_427a_c211_919e;
+const STAND_A_BACK: u64 = 0xfbc0_427a_c211_919f;
+const STAND_B_TAKEN: u64 = 0x635d_09de_ff71_64c0;
+const STAND_B_BACK: u64 = 0x635d_09de_ff71_64c1;
+
+/// A map's first stand handle and its stands' vars (by SetBits index).
+fn station_vars(level: u64) -> Option<(u16, &'static [(u64, u64); 120])> {
+    match level {
+        LEVEL_FISSION => Some((FISSION_STATION_HANDLE, &FISSION_STATION_VARS)),
+        LEVEL_GAUSS => Some((GAUSS_STATION_HANDLE, &GAUSS_STATION_VARS)),
+        LEVEL_DYSON => Some((DYSON_STATION_HANDLE, &DYSON_STATION_VARS)),
+        LEVEL_COMBUSTION => Some((COMBUSTION_STATION_HANDLE, &COMBUSTION_STATION_VARS)),
+        _ => None,
+    }
+}
+
 /// Native Fission 2026-12-08: each end-game pillar has a level var, 1.0 while
 /// it is down and 0 while it is raised, set a frame after its raise and lower
 /// events (ours sent the events only, and the pillars never moved). Handles
-/// 0x101, 0x102 and 0x107 were never shot in the recording: their vars are
-/// three of `8088bb2ff0100a93`, `b6504aac9c39a815`, `c768d42a5062d9dd`, but
-/// which is which is not known.
-const FISSION_PILLAR_VARS: [(u16, u64); 5] = [
+/// 0x101, 0x102 and 0x107 were never shot in the recording: their vars come
+/// from the others by the handle hash (`tools/gen_combat_vars.barrier_var`,
+/// which gives the five recorded ones exactly), each one of the level's
+/// otherwise unused vars.
+const FISSION_PILLAR_VARS: [(u16, u64); 8] = [
     (0x100, 0xd910_d549_8527_2e35),
+    (0x101, 0xc768_d42a_5062_d9dd),
+    (0x102, 0x8088_bb2f_f010_0a93),
     (0x103, 0x9ef0_ba4c_2555_fd7b),
     (0x104, 0xf1b0_25a9_3c4b_7b5b),
     (0x105, 0xefc8_24ca_e90e_8cb3),
     (0x106, 0xa828_4bcf_497c_5ffd),
+    (0x107, 0xb650_4aac_9c39_a815),
 ];
 /// The payload's checkpoint events (Fission sends them with its trackpoint
 /// events; every other payload map when the checkpoint is reached).
@@ -973,6 +1000,8 @@ pub struct Combat {
     home_fx: Option<(u16, u8)>,
     /// Fission's raised pillars (`FISSION_PILLAR_VARS`).
     pillars_raised: Vec<u16>,
+    /// Gear stand vars set since the level loaded (all start at 1.0).
+    stands: Vec<(u64, f32)>,
     script: Script,
     /// Slots with a hand on the payload (their touch states).
     holders: Vec<u8>,
@@ -1072,6 +1101,7 @@ impl Combat {
             early_lock: false,
             home_fx: None,
             pillars_raised: Vec::new(),
+            stands: Vec::new(),
             script: Script::of(level),
             holders: Vec::new(),
             team_slots: Vec::new(),
@@ -1169,6 +1199,7 @@ impl Combat {
         }
         self.script.vars(&mut v);
         v.extend(self.track_set.iter().copied());
+        v.extend(self.stands.iter().map(|&(var, x)| (var, Val::F32(x))));
         if self.level == LEVEL_FISSION {
             v.extend(FISSION_PILLAR_VARS.iter().map(|&(h, var)| (var, Val::F32(if self.pillars_raised.contains(&h) { 0.0 } else { 1.0 }))));
         }
@@ -1307,7 +1338,7 @@ impl Combat {
             return None;
         }
         if !self.private || self.capture.is_none() || self.phase != Phase::Waiting || self.starting.is_some() {
-            tracing::info!(sym = format_args!("{sym:#018x}"), "private combat RULES press ignored (not a capture match waiting for ready)");
+            tracing::debug!(sym = format_args!("{sym:#018x}"), "private combat RULES press ignored (not a capture match waiting for ready)");
             return Some(Vec::new());
         }
         (self.start_score, self.unlock, self.capture_secs) = v;
@@ -1550,6 +1581,32 @@ impl Combat {
     /// level's scripts do with it natively.
     pub fn client_event(&mut self, sym: u64, module: u64, handle: u16) {
         self.script.event(sym, module, handle);
+        if let Some((first, table)) = station_vars(self.level)
+            && let Some(&(a, b)) = handle.checked_sub(first).and_then(|i| table.get(usize::from(i)))
+        {
+            match sym {
+                STAND_A_TAKEN => self.set_stand(a, 0.0),
+                STAND_A_BACK => self.set_stand(a, 1.0),
+                STAND_B_TAKEN => self.set_stand(b, 0.0),
+                STAND_B_BACK => self.set_stand(b, 1.0),
+                _ => {}
+            }
+        }
+    }
+
+    /// Gear stand `index`'s SetBits bit cleared: its gun is on it again.
+    pub fn station_freed(&mut self, index: u32) {
+        if let Some(&(a, b)) = station_vars(self.level).and_then(|(_, t)| t.get(index as usize)) {
+            self.set_stand(a, 1.0);
+            self.set_stand(b, 1.0);
+        }
+    }
+
+    fn set_stand(&mut self, var: u64, v: f32) {
+        match self.stands.iter_mut().find(|e| e.0 == var) {
+            Some(e) => e.1 = v,
+            None => self.stands.push((var, v)),
+        }
     }
 
     /// A client's gear went active (`EV_GEAR_ACTIVE`, already relayed):
@@ -2386,7 +2443,10 @@ impl Combat {
     }
 
     /// The match area's object set with the payload where it is now, stamped
-    /// `now_us` (the server frame's time), for the physics mailbox.
+    /// `now_us` (the server frame's time), for the physics mailbox. All 64
+    /// bits: native's stamp equals the frame message's time, and clients drop
+    /// states stamped off it (with only its low 32 bits, once the server's
+    /// clock passed 2^32 us the payload stayed put on every client).
     pub fn payload_physics(&self, now_us: u64) -> Option<Vec<u8>> {
         if matches!(self.level, LEVEL_DYSON | LEVEL_COMBUSTION) {
             // No payload, but the same object set: three records off the map
@@ -2394,7 +2454,7 @@ impl Combat {
             // pair, byte for byte but the area id and the time).
             let mut d: Vec<u8> = (0..CAPTURE_PHYS.len() / 2).map(|i| u8::from_str_radix(&CAPTURE_PHYS[2 * i..2 * i + 2], 16).unwrap_or(0)).collect();
             d[4..8].copy_from_slice(&self.level.to_le_bytes()[..4]);
-            d[8..16].copy_from_slice(&(now_us & 0xffff_ffff).to_le_bytes());
+            d[8..16].copy_from_slice(&now_us.to_le_bytes());
             return Some(d);
         }
         let p = self.payload.as_ref()?;
@@ -2404,7 +2464,7 @@ impl Combat {
             _ => return None,
         };
         let mut d: Vec<u8> = (0..template.len() / 2).map(|i| u8::from_str_radix(&template[2 * i..2 * i + 2], 16).unwrap_or(0)).collect();
-        d[8..16].copy_from_slice(&(now_us & 0xffff_ffff).to_le_bytes());
+        d[8..16].copy_from_slice(&now_us.to_le_bytes());
         let at = p.track.pos(p.dist);
         let f = p.track.facing(p.dist);
         let r = PHYS_HEAD_BITS + index * PHYS_RECORD_BITS;
@@ -2567,6 +2627,26 @@ mod tests {
         (team, true, Some(p.track.pos(p.dist)), 0)
     }
 
+    /// A whole push from the start: past checkpoint 1, down the lift, and on
+    /// towards checkpoint 2 while an attacker holds it.
+    #[test]
+    fn fission_payload_moves_on_after_checkpoint_one() {
+        let mut c = playing(fission());
+        let mut t = 0.0;
+        let mut log = Vec::new();
+        while t < 120.0 {
+            let me = on_payload(&mut c, 1);
+            c.step(1.0 / 120.0, &[me]);
+            t += 1.0 / 120.0;
+            if (t * 120.0) as u32 % 600 == 0 {
+                let p = c.payload.as_ref().expect("p");
+                log.push((t as u32, p.dist, p.next, p.state, p.autodrive_to, p.hold, p.speed));
+            }
+        }
+        let p = c.payload.as_ref().expect("p");
+        assert!(p.dist > 70.0, "{log:?}");
+    }
+
     /// Native Fission: checkpoint 1 (56.52 m) starts an autodrive at 0.15 m/s
     /// to the 0x20 point (59.31 m), the clock held, state 2 from 5 s in.
     #[test]
@@ -2670,6 +2750,44 @@ mod tests {
         // The tag stays the baseline's.
         assert_eq!(Val::F32(0.0).resolve(0x26ff_2439_3f80_0000), 0x26ff_2439_0000_0000);
         assert!(var(&playing(gauss()), 0xefc8_24ca_e90e_8cb3).is_none());
+        // Every pillar, the three never recorded too, starts down (1.0) in
+        // the captured baseline, and each moves.
+        let base = &crate::engine::msg::baseline(LEVEL_FISSION, 0).expect("Fission baseline")[0];
+        for (h, v) in FISSION_PILLAR_VARS {
+            assert!(crate::engine::msg::var_raw(base, v).is_some_and(|x| x & 0xffff_ffff == 0x3f80_0000), "pillar {h:#x}");
+            c.set_pillars_raised(vec![h]);
+            assert_eq!(var(&c, v), Some(Val::F32(0.0)), "pillar {h:#x}");
+        }
+    }
+
+    /// Native Fission server 87.98-120.45 and 595.16: slot 1 takes stand
+    /// 0x62's gun (both its vars 0), holsters and draws it (A follows), and
+    /// the stand is freed (both 1.0).
+    #[test]
+    fn fission_gear_stand_vars_follow_native() {
+        let mut c = playing(fission());
+        let (a, b) = (0x31ac_41e6_60cf_7334, 0x51c6_7da3_6c04_9a9e);
+        assert_eq!(var(&c, a), None, "untouched: the baseline's 1.0");
+        c.client_event(STAND_B_TAKEN, OBJECT_MODULE, 0x62);
+        c.client_event(STAND_A_TAKEN, OBJECT_MODULE, 0x62);
+        assert_eq!((var(&c, a), var(&c, b)), (Some(Val::F32(0.0)), Some(Val::F32(0.0))));
+        c.client_event(STAND_A_BACK, OBJECT_MODULE, 0x62);
+        assert_eq!((var(&c, a), var(&c, b)), (Some(Val::F32(1.0)), Some(Val::F32(0.0))));
+        c.client_event(STAND_A_TAKEN, OBJECT_MODULE, 0x62);
+        c.station_freed(1);
+        assert_eq!((var(&c, a), var(&c, b)), (Some(Val::F32(1.0)), Some(Val::F32(1.0))));
+        // Stands 0x61 and 0x8e: native's pairs.
+        c.client_event(STAND_B_TAKEN, OBJECT_MODULE, 0x61);
+        assert_eq!(var(&c, 0x1626_12a6_cc76_49d0), Some(Val::F32(0.0)));
+        c.client_event(STAND_A_TAKEN, OBJECT_MODULE, 0x8e);
+        assert_eq!(var(&c, 0x06eb_d252_e888_72d0), Some(Val::F32(0.0)));
+        // Every map's stands are in its captured baseline.
+        for (level, name) in [(LEVEL_GAUSS, "gauss"), (LEVEL_DYSON, "dyson"), (LEVEL_COMBUSTION, "combustion"), (LEVEL_FISSION, "fission")] {
+            let (_, t) = station_vars(level).expect("stands");
+            let base = &crate::engine::msg::baseline(level, 0).unwrap_or_else(|| panic!("{name} baseline"))[0];
+            let at_one = |v: u64| crate::engine::msg::var_raw(base, v).is_some_and(|x| x & 0xffff_ffff == 0x3f80_0000);
+            assert!(t.iter().all(|&(x, y)| at_one(x) && at_one(y)), "{name}");
+        }
     }
 
     /// The payload never pitches: level all along Fission's track, the lift's
@@ -3191,6 +3309,18 @@ mod tests {
             }
             let v = (c.payload_dist().expect("d") - a) / 2.0;
             assert!((v - want).abs() < 0.02, "from {from} with {n}: {v}");
+        }
+    }
+
+    /// The stamp is the frame's whole time, past 2^32 us too (our clock is
+    /// the PC's uptime: 0x1_f154_ddc3 is from a match whose payload never
+    /// moved on the clients while the stamp kept only the low 32 bits).
+    #[test]
+    fn payload_physics_stamp_is_the_whole_frame_time() {
+        let now = 0x1_f154_ddc3u64;
+        for c in [gauss(), fission()] {
+            let d = c.payload_physics(now).expect("physics");
+            assert_eq!(u64::from_le_bytes(d[8..16].try_into().expect("8")), now);
         }
     }
 

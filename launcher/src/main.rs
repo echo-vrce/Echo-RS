@@ -1,4 +1,6 @@
-//! Echo Server Launcher: a one-page front end for `echo-rust-server`.
+//! Echo-RS: the launcher, a front end for `echo-rust-server`. The first run
+//! asks for the backend config; then Home (start, matches, log), Games,
+//! Balance and Settings tabs, in a light or dark theme.
 //!
 //! Paste the EchoRelay or Nakama config (`config.json` with
 //! `serverdb_host`), set how many game servers run at once, the ports, the
@@ -41,10 +43,12 @@ const MAPS: &[(&str, &str)] = &[
     ("mpl_combat_gauss", "Gauss"),
 ];
 
+/// The launcher's name, on its window, header and tray.
+const APP_NAME: &str = "Echo-RS";
+
 const LOG_LINES: usize = 3000;
-const GREEN: Color32 = Color32::from_rgb(90, 200, 130);
-const AMBER: Color32 = Color32::from_rgb(235, 170, 60);
-const RED: Color32 = Color32::from_rgb(235, 95, 95);
+/// A byte-order mark some editors put at the start of a saved file.
+const BOM: char = '\u{feff}';
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 enum ModeChoice {
@@ -105,6 +109,17 @@ struct Setup {
     /// Up to 8 players a team instead of 5 (`--allow-8v8`).
     #[serde(default)]
     allow_8v8: bool,
+    /// Light or dark window.
+    #[serde(default = "dark")]
+    theme: Theme,
+    /// First-run setup done: from then on the connection settings stay
+    /// folded away until opened.
+    #[serde(default)]
+    configured: bool,
+}
+
+fn dark() -> Theme {
+    Theme::Dark
 }
 
 impl Default for Setup {
@@ -130,6 +145,8 @@ impl Default for Setup {
             debug_log: false,
             event_drive: true,
             allow_8v8: false,
+            theme: Theme::Dark,
+            configured: false,
         }
     }
 }
@@ -619,6 +636,8 @@ struct App {
     tray: Option<tray::Tray>,
     hidden: bool,
     page: Page,
+    /// The connection settings are open on the Settings page.
+    edit_connection: bool,
     settings: settings::State,
     updater: update::Updater,
     /// The playit.gg help window is open.
@@ -629,15 +648,20 @@ struct App {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    Server,
-    Servers,
+    Home,
+    Games,
+    Balance,
     Settings,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
-        style(&cc.egui_ctx);
-        let setup = std::fs::read_to_string(setup_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut setup: Setup = std::fs::read_to_string(setup_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches(BOM)).ok()).unwrap_or_default();
+        // Saved before first-run setup existed, with a working config: done.
+        if !setup.configured && matches!(setup.parse(), Parsed::Ok(_)) {
+            setup.configured = true;
+        }
+        style(&cc.egui_ctx, setup.theme);
         let bridge = tray::Bridge::new(cc.egui_ctx.clone());
         #[cfg(windows)]
         {
@@ -676,7 +700,8 @@ impl App {
             bridge,
             tray: None,
             hidden: false,
-            page: Page::Server,
+            page: Page::Home,
+            edit_connection: false,
             settings: settings::State::default(),
             updater,
             playit_help: false,
@@ -694,43 +719,32 @@ impl App {
                 let mins = draining.map_or(0, |d| d.elapsed().as_secs() / 60);
                 (
                     format!("Updating to {t}: waiting for the running matches to empty ({mins} min)"),
-                    AMBER,
+                    c_amber(),
                     Some("Running matches take nobody new and play on until their players leave; idle game servers have stopped. Then the update goes in and the servers start again on their own.".to_string()),
                 )
             }
-            Status::Ready(t) if live && self.setup.auto_update => (format!("{t} ready: updating once the running matches are over"), AMBER, None),
-            Status::Ready(t) if live => (format!("{t} ready"), AMBER, Some("Update when empty: running matches finish first, then the servers restart on the new version.".to_string())),
-            Status::Ready(t) => (format!("Installing {t}…"), AMBER, None),
-            Status::Idle => ("Not checked yet".to_string(), MUTED, None),
-            Status::Checking => ("Checking for updates…".to_string(), MUTED, None),
-            Status::UpToDate(t) => ("Up to date".to_string(), GREEN, Some(format!("Newest release on GitHub: {t}"))),
-            Status::Downloading(t) => (format!("Downloading {t}…"), AMBER, None),
-            Status::Installed { tag, restart: true } => (format!("Updated to {tag}: restarting the launcher…"), GREEN, None),
-            Status::Installed { tag, restart: false } => (format!("Updated to {tag}"), GREEN, None),
-            Status::Failed(e) => ("Update check failed".to_string(), RED, Some(e)),
+            Status::Ready(t) if live && self.setup.auto_update => (format!("{t} ready: updating once the running matches are over"), c_amber(), None),
+            Status::Ready(t) if live => (format!("{t} ready"), c_amber(), Some("Update when empty: running matches finish first, then the servers restart on the new version.".to_string())),
+            Status::Ready(t) => (format!("Installing {t}…"), c_amber(), None),
+            Status::Idle => ("Not checked yet".to_string(), c_muted(), None),
+            Status::Checking => ("Checking for updates…".to_string(), c_muted(), None),
+            Status::UpToDate(t) => ("Up to date".to_string(), c_green(), Some(format!("Newest release on GitHub: {t}"))),
+            Status::Downloading(t) => (format!("Downloading {t}…"), c_amber(), None),
+            Status::Installed { tag, restart: true } => (format!("Updated to {tag}: restarting the launcher…"), c_green(), None),
+            Status::Installed { tag, restart: false } => (format!("Updated to {tag}"), c_green(), None),
+            Status::Failed(e) => ("Update check failed".to_string(), c_red(), Some(e)),
         };
         let busy = self.updater.busy();
-        ui.add_space(10.0);
-        egui::Frame::default()
-            .fill(CARD)
-            .stroke(egui::Stroke::new(1.0_f32, BORDER))
-            .corner_radius(10)
-            .inner_margin(egui::Margin::symmetric(12, 7))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+        {
+            {
                 ui.horizontal(|ui| {
-                    // Version badge.
-                    egui::Frame::default().fill(RAISED).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
-                        ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).size(12.5).strong().color(TEXT));
-                    });
-                    ui.add_space(4.0);
                     if busy {
-                        ui.add(egui::Spinner::new().size(12.0).color(MUTED));
+                        ui.add(egui::Spinner::new().size(12.0).color(c_muted()));
                     } else {
                         let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                         ui.painter().circle_filled(r.center(), 4.0, color);
                     }
-                    let l = ui.label(RichText::new(text).size(13.0).color(if color == MUTED { MUTED } else { TEXT }));
+                    let l = ui.label(RichText::new(text).size(13.0).color(if color == c_muted() { c_muted() } else { c_text() }));
                     if let Some(d) = detail {
                         l.on_hover_text(d);
                     }
@@ -758,7 +772,7 @@ impl App {
                         }
                         ui.add_space(6.0);
                         let auto = ui
-                            .checkbox(&mut self.setup.auto_update, RichText::new("Auto-update").size(12.5).color(MUTED))
+                            .checkbox(&mut self.setup.auto_update, RichText::new("Auto-update").size(12.5).color(c_muted()))
                             .on_hover_text("Check GitHub as the launcher starts and every 30 minutes. A new release goes in once the running matches are over: they take nobody new, idle servers stop, and the servers start again on the new version.");
                         if auto.changed() {
                             self.shared.auto_update.store(self.setup.auto_update, Ordering::Relaxed);
@@ -766,7 +780,8 @@ impl App {
                         }
                     });
                 });
-            });
+            }
+        }
     }
 
     fn live(&self) -> bool {
@@ -808,7 +823,7 @@ impl App {
         push(&self.log, format!("> {} {}", exe.display(), shown.join(" ")));
         // Debug lines (disc and touch decisions, pings, packet summaries)
         // only when asked for: they cost the server more than anything else.
-        let log_filter = std::env::var("ERS_LOG").unwrap_or_else(|_| if self.setup.debug_log { "info,echo_rust_server::engine::session=debug".into() } else { "info".into() });
+        let log_filter = std::env::var("ERS_LOG").unwrap_or_else(|_| if self.setup.debug_log { "info,echo_rust_server=debug".into() } else { "info".into() });
         match self.shared.spawn(&Launch { exe, args, log_filter }, &self.log, &self.ctx) {
             Ok(()) => self.status = "Running.".into(),
             Err(e) => self.status = format!("Could not start: {e}"),
@@ -843,46 +858,138 @@ impl App {
 
 // ---- Look ---------------------------------------------------------------
 
-const BG: Color32 = Color32::from_rgb(14, 16, 22);
-const CARD: Color32 = Color32::from_rgb(23, 26, 35);
-const BORDER: Color32 = Color32::from_rgb(38, 43, 56);
-const FIELD: Color32 = Color32::from_rgb(11, 13, 18);
-const RAISED: Color32 = Color32::from_rgb(34, 38, 50);
-const TEXT: Color32 = Color32::from_rgb(232, 235, 242);
-const MUTED: Color32 = Color32::from_rgb(132, 140, 160);
-const ACCENT: Color32 = Color32::from_rgb(88, 140, 255);
+/// Light or dark: the window's colours follow it.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+enum Theme {
+    Dark,
+    Light,
+}
 
-fn style(ctx: &egui::Context) {
+static LIGHT: AtomicBool = AtomicBool::new(false);
+
+struct Palette {
+    bg: Color32,
+    card: Color32,
+    border: Color32,
+    field: Color32,
+    raised: Color32,
+    hover: Color32,
+    text: Color32,
+    muted: Color32,
+    accent: Color32,
+    green: Color32,
+    amber: Color32,
+    red: Color32,
+    log: Color32,
+}
+
+const DARK_PALETTE: Palette = Palette {
+    bg: Color32::from_rgb(15, 17, 22),
+    card: Color32::from_rgb(24, 27, 34),
+    border: Color32::from_rgb(40, 45, 56),
+    field: Color32::from_rgb(12, 14, 18),
+    raised: Color32::from_rgb(34, 38, 48),
+    hover: Color32::from_rgb(46, 52, 66),
+    text: Color32::from_rgb(234, 237, 243),
+    muted: Color32::from_rgb(140, 148, 166),
+    accent: Color32::from_rgb(92, 142, 255),
+    green: Color32::from_rgb(90, 200, 130),
+    amber: Color32::from_rgb(235, 170, 60),
+    red: Color32::from_rgb(235, 95, 95),
+    log: Color32::from_rgb(172, 178, 194),
+};
+
+const LIGHT_PALETTE: Palette = Palette {
+    bg: Color32::from_rgb(243, 245, 249),
+    card: Color32::from_rgb(255, 255, 255),
+    border: Color32::from_rgb(218, 223, 232),
+    field: Color32::from_rgb(247, 248, 251),
+    raised: Color32::from_rgb(236, 239, 245),
+    hover: Color32::from_rgb(225, 230, 240),
+    text: Color32::from_rgb(24, 28, 38),
+    muted: Color32::from_rgb(104, 112, 130),
+    accent: Color32::from_rgb(45, 100, 230),
+    green: Color32::from_rgb(30, 145, 80),
+    amber: Color32::from_rgb(190, 120, 10),
+    red: Color32::from_rgb(205, 55, 60),
+    log: Color32::from_rgb(60, 66, 80),
+};
+
+fn pal() -> &'static Palette {
+    if LIGHT.load(Ordering::Relaxed) { &LIGHT_PALETTE } else { &DARK_PALETTE }
+}
+
+fn c_bg() -> Color32 {
+    pal().bg
+}
+fn c_card() -> Color32 {
+    pal().card
+}
+fn c_border() -> Color32 {
+    pal().border
+}
+fn c_field() -> Color32 {
+    pal().field
+}
+fn c_raised() -> Color32 {
+    pal().raised
+}
+fn c_text() -> Color32 {
+    pal().text
+}
+fn c_muted() -> Color32 {
+    pal().muted
+}
+fn c_accent() -> Color32 {
+    pal().accent
+}
+fn c_green() -> Color32 {
+    pal().green
+}
+fn c_amber() -> Color32 {
+    pal().amber
+}
+fn c_red() -> Color32 {
+    pal().red
+}
+/// Text on an accent-filled button (white in both themes).
+fn on_accent() -> Color32 {
+    Color32::WHITE
+}
+
+fn style(ctx: &egui::Context, theme: Theme) {
     use egui::{CornerRadius, Stroke};
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = CARD;
-    v.extreme_bg_color = FIELD;
-    v.faint_bg_color = CARD;
-    v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = ACCENT.gamma_multiply(0.45);
-    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    v.hyperlink_color = ACCENT;
-    v.window_corner_radius = CornerRadius::same(10);
+    LIGHT.store(theme == Theme::Light, Ordering::Relaxed);
+    let mut v = if theme == Theme::Light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    v.panel_fill = c_bg();
+    v.window_fill = c_card();
+    v.extreme_bg_color = c_field();
+    v.faint_bg_color = c_raised();
+    v.override_text_color = Some(c_text());
+    v.selection.bg_fill = c_accent().gamma_multiply(0.35);
+    v.selection.stroke = Stroke::new(1.0_f32, c_accent());
+    v.hyperlink_color = c_accent();
+    v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = CornerRadius::same(8);
     v.slider_trailing_fill = true;
-    let r = CornerRadius::same(7);
+    v.window_stroke = Stroke::new(1.0_f32, c_border());
+    let r = CornerRadius::same(8);
     for (w, fill, stroke) in [
-        (&mut v.widgets.noninteractive, CARD, BORDER),
-        (&mut v.widgets.inactive, RAISED, BORDER),
-        (&mut v.widgets.hovered, Color32::from_rgb(44, 50, 66), Color32::from_rgb(70, 80, 104)),
-        (&mut v.widgets.active, ACCENT, ACCENT),
-        (&mut v.widgets.open, RAISED, ACCENT),
+        (&mut v.widgets.noninteractive, c_card(), c_border()),
+        (&mut v.widgets.inactive, c_raised(), c_border()),
+        (&mut v.widgets.hovered, pal().hover, c_accent().gamma_multiply(0.6)),
+        (&mut v.widgets.active, c_accent(), c_accent()),
+        (&mut v.widgets.open, c_raised(), c_accent()),
     ] {
         w.bg_fill = fill;
         w.weak_bg_fill = fill;
         w.bg_stroke = Stroke::new(1.0_f32, stroke);
         w.corner_radius = r;
         w.expansion = 0.0;
-        w.fg_stroke = Stroke::new(1.0_f32, TEXT);
+        w.fg_stroke = Stroke::new(1.0_f32, c_text());
     }
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    // egui draws bold text in the pressed-widget colour: keep it readable.
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, c_text());
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(10.0, 10.0);
@@ -906,13 +1013,13 @@ fn style(ctx: &egui::Context) {
 /// A rounded panel with a small caption.
 fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::default()
-        .fill(CARD)
-        .stroke(egui::Stroke::new(1.0_f32, BORDER))
+        .fill(c_card())
+        .stroke(egui::Stroke::new(1.0_f32, c_border()))
         .corner_radius(12)
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title.to_uppercase()).size(12.0).strong().extra_letter_spacing(1.2).color(MUTED));
+            ui.label(RichText::new(title.to_uppercase()).size(12.0).strong().extra_letter_spacing(1.2).color(c_muted()));
             ui.add_space(4.0);
             add(ui)
         })
@@ -920,18 +1027,18 @@ fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R)
 }
 
 fn hint(ui: &mut egui::Ui, s: &str) {
-    ui.label(RichText::new(s).size(12.5).color(MUTED));
+    ui.label(RichText::new(s).size(12.5).color(c_muted()));
 }
 
 /// A row of options that act as one control.
 fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, opts: &[(T, &str)]) {
-    egui::Frame::default().fill(FIELD).corner_radius(9).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
+    egui::Frame::default().fill(c_field()).corner_radius(9).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             for (v, l) in opts {
                 let on = *value == *v;
-                let b = egui::Button::new(RichText::new(*l).color(if on { Color32::WHITE } else { MUTED }).strong())
-                    .fill(if on { ACCENT } else { Color32::TRANSPARENT })
+                let b = egui::Button::new(RichText::new(*l).color(if on { on_accent() } else { c_muted() }).strong())
+                    .fill(if on { c_accent() } else { Color32::TRANSPARENT })
                     .stroke(egui::Stroke::NONE)
                     .corner_radius(7)
                     .min_size(egui::vec2(104.0, 30.0));
@@ -950,13 +1057,13 @@ fn chips(ui: &mut egui::Ui, list: &[(&str, &str)], off: &mut Vec<String>) {
         for (n, l) in list {
             let excluded = off.iter().any(|m| m == n);
             let text = if excluded {
-                RichText::new(format!("🗙  {l}")).color(Color32::from_rgb(255, 170, 170)).strikethrough()
+                RichText::new(format!("🗙  {l}")).color(c_red()).strikethrough()
             } else {
-                RichText::new(format!("✔  {l}")).color(TEXT)
+                RichText::new(format!("✔  {l}")).color(c_text())
             };
             let b = egui::Button::new(text)
-                .fill(if excluded { Color32::from_rgb(70, 30, 36) } else { RAISED })
-                .stroke(egui::Stroke::new(1.0_f32, if excluded { Color32::from_rgb(120, 50, 58) } else { BORDER }))
+                .fill(if excluded { c_red().gamma_multiply(0.14) } else { c_raised() })
+                .stroke(egui::Stroke::new(1.0_f32, if excluded { c_red().gamma_multiply(0.5) } else { c_border() }))
                 .corner_radius(20);
             if ui.add(b).on_hover_text(if excluded { "Excluded: click to allow" } else { "Allowed: click to exclude" }).clicked() {
                 off.retain(|m| m != n);
@@ -983,7 +1090,7 @@ impl App {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let age = now.saturating_sub(doc["updated"].as_u64().unwrap_or(0));
         if age > 15 {
-            pill(ui, &format!("Not updating (last {} ago); the server may be stopped", ago(age)), AMBER);
+            pill(ui, &format!("Not updating (last {} ago); the server may be stopped", ago(age)), c_amber());
             ui.add_space(6.0);
         }
         let servers = doc["servers"].as_array().cloned().unwrap_or_default();
@@ -1000,7 +1107,7 @@ impl App {
                 players,
                 plural(players)
             ))
-            .color(MUTED),
+            .color(c_muted()),
         );
         ui.add_space(4.0);
         if busy.is_empty() {
@@ -1036,18 +1143,18 @@ fn team_color(team: &str) -> Color32 {
     match team {
         "blue" => Color32::from_rgb(90, 150, 255),
         "orange" => Color32::from_rgb(255, 150, 60),
-        "spectator" | "moderator" => MUTED,
-        _ => TEXT,
+        "spectator" | "moderator" => c_muted(),
+        _ => c_text(),
     }
 }
 
 fn ping_color(ms: u64) -> Color32 {
     if ms < 90 {
-        GREEN
+        c_green()
     } else if ms < 160 {
-        AMBER
+        c_amber()
     } else {
-        RED
+        c_red()
     }
 }
 
@@ -1082,10 +1189,10 @@ fn server_card(ui: &mut egui::Ui, s: &serde_json::Value) {
     card(ui, &title, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new(x["mode"].as_str().unwrap_or("?")).size(17.0).strong());
-            ui.label(RichText::new(x["map"].as_str().unwrap_or("")).color(MUTED));
+            ui.label(RichText::new(x["map"].as_str().unwrap_or("")).color(c_muted()));
         });
         if let Some(line) = score_line(&x["score"]) {
-            ui.label(RichText::new(line).size(15.0).color(ACCENT));
+            ui.label(RichText::new(line).size(15.0).color(c_accent()));
         }
         ui.add_space(4.0);
         let players = x["players"].as_array().cloned().unwrap_or_default();
@@ -1094,7 +1201,7 @@ fn server_card(ui: &mut egui::Ui, s: &serde_json::Value) {
         } else {
             egui::Grid::new(("players", s["instance"].as_u64())).num_columns(3).spacing([28.0, 4.0]).striped(true).show(ui, |ui| {
                 for h in ["Player", "Team", "Ping"] {
-                    ui.label(RichText::new(h).size(12.0).color(MUTED));
+                    ui.label(RichText::new(h).size(12.0).color(c_muted()));
                 }
                 ui.end_row();
                 for p in &players {
@@ -1104,7 +1211,7 @@ fn server_card(ui: &mut egui::Ui, s: &serde_json::Value) {
                     ui.label(RichText::new(team).color(team_color(team)));
                     match p["ping_ms"].as_u64() {
                         Some(ms) => ui.label(RichText::new(format!("{ms} ms")).color(ping_color(ms))),
-                        None => ui.label(RichText::new("–").color(MUTED)),
+                        None => ui.label(RichText::new("–").color(c_muted())),
                     };
                     ui.end_row();
                 }
@@ -1113,7 +1220,7 @@ fn server_card(ui: &mut egui::Ui, s: &serde_json::Value) {
         ui.add_space(6.0);
         let lobby = x["lobby"].as_str().unwrap_or("");
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Lobby ID").color(MUTED));
+            ui.label(RichText::new("Lobby ID").color(c_muted()));
             let mut text = lobby.to_string();
             ui.add(egui::TextEdit::singleline(&mut text).font(egui::TextStyle::Monospace).desired_width(330.0));
             if ui.button("Copy").on_hover_text("Copy the lobby ID").clicked() {
@@ -1154,7 +1261,7 @@ fn parse_tunnels(text: &str) -> Result<Vec<String>, String> {
 
 /// The "?" next to a setting: opens its help window.
 fn help_button(ui: &mut egui::Ui, open: &mut bool, what: &str) {
-    let b = egui::Button::new(RichText::new("?").strong().color(ACCENT)).fill(FIELD).stroke(egui::Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.6))).corner_radius(20).min_size(egui::vec2(22.0, 22.0));
+    let b = egui::Button::new(RichText::new("?").strong().color(c_accent())).fill(c_field()).stroke(egui::Stroke::new(1.0_f32, c_accent().gamma_multiply(0.6))).corner_radius(20).min_size(egui::vec2(22.0, 22.0));
     if ui.add(b).on_hover_text(format!("How to set up {what}")).clicked() {
         *open = !*open;
     }
@@ -1163,12 +1270,12 @@ fn help_button(ui: &mut egui::Ui, open: &mut bool, what: &str) {
 /// A numbered step in a help window.
 fn step(ui: &mut egui::Ui, n: u32, title: &str, body: &str) {
     ui.horizontal_top(|ui| {
-        ui.label(RichText::new(format!("{n}")).size(16.0).strong().color(ACCENT));
+        ui.label(RichText::new(format!("{n}")).size(16.0).strong().color(c_accent()));
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(title).strong().color(TEXT));
+            ui.label(RichText::new(title).strong().color(c_text()));
             if !body.is_empty() {
-                ui.label(RichText::new(body).size(12.5).color(MUTED));
+                ui.label(RichText::new(body).size(12.5).color(c_muted()));
             }
         });
     });
@@ -1179,25 +1286,25 @@ fn step(ui: &mut egui::Ui, n: u32, title: &str, body: &str) {
 fn field_label(ui: &mut egui::Ui, label: &str, help: &str) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(RichText::new(label).color(TEXT));
+        ui.label(RichText::new(label).color(c_text()));
         if !help.is_empty() {
-            ui.label(RichText::new(help).size(12.0).color(MUTED));
+            ui.label(RichText::new(help).size(12.0).color(c_muted()));
         }
     });
 }
 
 fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::default().fill(color.gamma_multiply(0.18)).corner_radius(20).inner_margin(egui::Margin::symmetric(12, 5)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-            ui.painter().circle_filled(r.center(), 4.5, color);
-            ui.label(RichText::new(text).color(color).strong());
-        });
+        // Laid out by hand, so it reads the same in right-to-left rows.
+        let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(15.0), color);
+        let (r, _) = ui.allocate_exact_size(egui::vec2(16.0 + galley.size().x, galley.size().y), egui::Sense::hover());
+        ui.painter().circle_filled(egui::pos2(r.left() + 5.0, r.center().y), 4.5, color);
+        ui.painter().galley(egui::pos2(r.left() + 16.0, r.top()), galley, color);
     });
 }
 
 fn big_button(text: &str, fill: Color32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).size(17.0).strong().color(Color32::WHITE))
+    egui::Button::new(RichText::new(text.to_string()).size(17.0).strong().color(on_accent()))
         .fill(fill)
         .stroke(egui::Stroke::NONE)
         .corner_radius(10)
@@ -1205,59 +1312,42 @@ fn big_button(text: &str, fill: Color32) -> egui::Button<'static> {
 }
 
 impl App {
-    fn connection(&mut self, ui: &mut egui::Ui) {
+    /// The pasted config.json, checked as it is typed.
+    fn config_section(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.setup;
-        card(ui, "Backend config", |ui| {
-            hint(ui, "Paste your EchoRelay or Nakama config.json. Game servers register with its serverdb_host.");
-            ui.add(
-                egui::TextEdit::multiline(&mut s.config_json)
-                    .code_editor()
-                    .desired_rows(7)
-                    .desired_width(f32::INFINITY)
-                    .margin(egui::Margin::same(10))
-                    .hint_text("{\n  \"serverdb_host\": \"ws://…/serverdb?…\",\n  …\n}"),
-            );
-            match s.parse() {
-                Parsed::Empty => {}
-                Parsed::Bad(e) => {
-                    ui.label(RichText::new(format!("🗙  {e}")).color(RED));
-                }
-                Parsed::Ok(u) => {
-                    ui.label(RichText::new(format!("✔  {}", redact(&u))).color(GREEN).size(13.0));
-                }
+        field_label(ui, "Backend config", "Paste your EchoVRCE (Nakama) or EchoRelay config.json. The game servers register with its serverdb_host.");
+        ui.add(
+            egui::TextEdit::multiline(&mut s.config_json)
+                .code_editor()
+                .desired_rows(6)
+                .desired_width(f32::INFINITY)
+                .margin(egui::Margin::same(10))
+                .hint_text("{\n  \"serverdb_host\": \"ws://…/serverdb?…\",\n  …\n}"),
+        );
+        match s.parse() {
+            Parsed::Empty => {}
+            Parsed::Bad(e) => {
+                ui.label(RichText::new(format!("🗙  {e}")).color(c_red()));
             }
-        });
-        ui.add_space(12.0);
+            Parsed::Ok(u) => {
+                ui.label(RichText::new(format!("✔  {}", redact(&u))).color(c_green()).size(13.0));
+            }
+        }
+    }
+
+    /// How players reach this PC: ports opened by the router, or playit.gg.
+    fn network_section(&mut self, ui: &mut egui::Ui) {
+        let s = &mut self.setup;
         let playit_help = &mut self.playit_help;
-        card(ui, "Network", |ui| {
-            egui::Grid::new("net").num_columns(2).spacing([24.0, 12.0]).min_col_width(170.0).show(ui, |ui| {
-                field_label(ui, "First UDP port", &format!("Uses UDP {}–{}", s.udp_port, s.udp_last()));
-                ui.add(egui::DragValue::new(&mut s.udp_port).range(1..=65535));
-                ui.end_row();
-                field_label(ui, "Region", "");
-                ui.add(egui::TextEdit::singleline(&mut s.region).desired_width(150.0));
-                ui.end_row();
-                field_label(ui, "Use playit.gg", "For when you can't open ports");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut s.playit, "");
-                    help_button(ui, playit_help, "playit.gg");
-                });
-                ui.end_row();
-                if !s.playit {
-                    field_label(ui, "Public IP", "Leave empty to detect");
-                    ui.add(egui::TextEdit::singleline(&mut s.public_ip).desired_width(150.0).hint_text("auto"));
-                    ui.end_row();
-                    field_label(ui, "Open ports automatically", "Asks the router (UPnP)");
-                    ui.checkbox(&mut s.upnp, "");
-                    ui.end_row();
-                }
-            });
-            if !s.playit {
-                hint(ui, "Needs UPnP on in the router. It can't work behind carrier-grade NAT (Starlink, most mobile): use playit.gg then.");
-                return;
-            }
-            ui.add_space(8.0);
-            field_label(ui, "playit.gg tunnel address", "One per game server, in order: commas or one per line");
+        field_label(ui, "How players reach you", "");
+        ui.horizontal(|ui| {
+            let mut playit = s.playit;
+            segmented(ui, &mut playit, &[(false, "Open ports"), (true, "playit.gg")]);
+            s.playit = playit;
+            help_button(ui, playit_help, "playit.gg");
+        });
+        if s.playit {
+            hint(ui, "For when ports can't be opened (Starlink, mobile internet, a router you can't change). Paste each tunnel's public address, in order: commas or one per line.");
             ui.add(
                 egui::TextEdit::multiline(&mut s.playit_addrs)
                     .code_editor()
@@ -1268,7 +1358,7 @@ impl App {
             match parse_tunnels(&s.playit_addrs) {
                 Ok(t) if t.is_empty() => {
                     ui.horizontal(|ui| {
-                        hint(ui, "Paste the address and port playit.gg shows for your UDP tunnel. Not set up yet?");
+                        hint(ui, "Not set up yet?");
                         if ui.link("Show me how").clicked() {
                             *playit_help = true;
                         }
@@ -1276,93 +1366,129 @@ impl App {
                 }
                 Ok(t) => {
                     let n = (t.len() as u32).min(s.max_games.max(1));
-                    egui::Grid::new("tunnels").num_columns(3).spacing([14.0, 3.0]).show(ui, |ui| {
+                    egui::Grid::new("tunnels").num_columns(2).spacing([14.0, 3.0]).show(ui, |ui| {
                         for (i, addr) in t.iter().take(n as usize).enumerate() {
-                            ui.label(RichText::new(format!("Game server {}", i + 1)).size(12.5).color(MUTED));
-                            ui.label(RichText::new(format!("{addr}  →  this PC, UDP {}", u32::from(s.udp_port) + i as u32)).size(12.5).color(GREEN));
+                            ui.label(RichText::new(format!("Game server {}", i + 1)).size(12.5).color(c_muted()));
+                            ui.label(RichText::new(format!("{addr}  →  UDP {}", u32::from(s.udp_port) + i as u32)).size(12.5).color(c_green()));
                             ui.end_row();
                         }
                     });
                     if t.len() as u32 > n {
-                        hint(ui, &format!("{} more address{} than \"Game servers\" allows: raise it to use them.", t.len() as u32 - n, if t.len() as u32 - n == 1 { "" } else { "es" }));
+                        hint(ui, &format!("{} more address{} than game servers: raise the count on Games to use them.", t.len() as u32 - n, if t.len() as u32 - n == 1 { "" } else { "es" }));
                     } else if s.max_games > n {
-                        hint(ui, &format!("Only {n} game server{} will run: one per tunnel. Add a tunnel for each extra one.", if n == 1 { "" } else { "s" }));
+                        hint(ui, &format!("Only {n} game server{} will run: one per tunnel address.", if n == 1 { "" } else { "s" }));
                     }
-                    hint(ui, "Each tunnel's local port in playit.gg must match the UDP port shown. Keep the playit program running while you host.");
                 }
                 Err(e) => {
-                    ui.label(RichText::new(format!("🗙  {e}")).color(RED));
+                    ui.label(RichText::new(format!("🗙  {e}")).color(c_red()));
                 }
+            }
+        } else {
+            ui.checkbox(&mut s.upnp, "Ask the router to open the ports (UPnP)");
+            hint(ui, "Needs UPnP on in the router; otherwise forward the UDP ports below yourself. Behind carrier-grade NAT (Starlink, most mobile) neither works: use playit.gg.");
+        }
+        ui.add_space(4.0);
+        egui::Grid::new("net").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
+            field_label(ui, "First UDP port", &format!("Uses UDP {}–{}", s.udp_port, s.udp_last()));
+            ui.add(egui::DragValue::new(&mut s.udp_port).range(1..=65535));
+            ui.end_row();
+            if !s.playit {
+                field_label(ui, "Public IP", "Empty: found automatically");
+                ui.add(egui::TextEdit::singleline(&mut s.public_ip).desired_width(160.0).hint_text("auto"));
+                ui.end_row();
+            }
+            field_label(ui, "Region", "Shown to the backend");
+            ui.add(egui::TextEdit::singleline(&mut s.region).desired_width(160.0));
+            ui.end_row();
+        });
+    }
+
+    /// First run: the connection, then the tabs.
+    fn first_run(&mut self, ui: &mut egui::Ui) {
+        let problems = self.setup.problems();
+        ui.vertical_centered(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Welcome").size(26.0).strong());
+            ui.label(RichText::new("Three things and your servers are ready to host. You can change them later in Settings.").color(c_muted()));
+        });
+        ui.add_space(14.0);
+        card(ui, "1 · Your backend", |ui| self.config_section(ui));
+        ui.add_space(12.0);
+        card(ui, "2 · Network", |ui| self.network_section(ui));
+        ui.add_space(12.0);
+        card(ui, "3 · Game servers", |ui| {
+            let s = &mut self.setup;
+            ui.horizontal(|ui| {
+                field_label(ui, "How many run at once", "Each hosts one match; they wait for players");
+                ui.add(egui::DragValue::new(&mut s.max_games).range(1..=128));
+            });
+        });
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| {
+            let ready = problems.is_empty();
+            if ui.add_enabled(ready, big_button("Save and continue", if ready { c_accent() } else { c_raised() })).clicked() {
+                self.setup.configured = true;
+                self.save();
+                self.page = Page::Home;
+            }
+            for p in problems {
+                ui.label(RichText::new(format!("⚠  {p}")).color(c_amber()));
             }
         });
     }
 
+    /// Games: how many, how fast, which modes and maps.
     fn games(&mut self, ui: &mut egui::Ui, live: bool) {
         let hz_before = self.setup.frame_hz;
         let servers_before = self.setup.game_count();
         let s = &mut self.setup;
         card(ui, "Game servers", |ui| {
-            egui::Grid::new("games").num_columns(2).spacing([24.0, 12.0]).min_col_width(170.0).show(ui, |ui| {
-                field_label(ui, "Game servers", "All of them run, waiting for players");
-                ui.add(egui::DragValue::new(&mut s.max_games).range(1..=128));
-                ui.end_row();
+            ui.horizontal(|ui| {
+                field_label(ui, "How many run at once", "All of them run, waiting for players");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(egui::DragValue::new(&mut s.max_games).range(1..=128));
+                });
             });
             if live {
-                hint(ui, "Raising this starts more game servers at once. Lowering it stops empty ones over it right away, and ones with a match once it ends.");
+                hint(ui, "Raising it starts more at once. Lowering it stops empty ones right away, and ones with a match once it ends.");
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Frame rate").strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{} Hz", s.frame_hz)).size(20.0).strong().color(ACCENT));
+                    ui.label(RichText::new(format!("{} Hz", s.frame_hz)).size(20.0).strong().color(c_accent()));
                 });
             });
+            ui.spacing_mut().slider_width = ui.available_width();
             ui.add(egui::Slider::new(&mut s.frame_hz, 10..=240).show_value(false));
-            hint(ui, "How often each game updates the disc, players and rules. 20 Hz is the default; native public servers run 120, comp servers 180. Higher is smoother but costs more CPU and bandwidth. Changes apply to running games at once.");
-            ui.add_space(8.0);
-            ui.add_enabled_ui(!live, |ui| {
-                ui.checkbox(&mut s.echocombat, RichText::new("EchoCombat").strong());
-                hint(ui, "Answers the EchoCombat mod. Off, players with the mod get stock Combat: its new gear is hidden.");
-                ui.add_space(8.0);
-                ui.checkbox(&mut s.allow_8v8, RichText::new("Allow 8v8").strong());
-                hint(ui, "Up to 8 players a team instead of 5. The 6th to 8th share their team's five spawn points, and the in-game scoreboard may only list five a team. Off, a joiner whose team is full plays on the other team, or watches if both are full. Takes effect at the next start.");
-                ui.add_space(8.0);
-                ui.checkbox(&mut s.debug_log, RichText::new("Debug logging").strong());
-                hint(ui, "Logs every grab, ping and packet summary. Only for tracking down a problem: it is the heaviest work the server does and fills the log fast. Takes effect at the next start.");
-                ui.add_space(8.0);
-                ui.checkbox(&mut s.event_drive, RichText::new("Faster player updates (experimental)").strong());
-                hint(ui, "Sends other players' movement as it arrives instead of waiting for the next game frame: about half the delay (2.4 ms instead of 4.5 ms on this server), and it arrives more evenly. Each player gets about 40% more packets. Not yet tried with full lobbies of real players. Takes effect at the next start.");
-            });
+            hint(ui, "How often each game updates the disc, players and rules. 120 Hz is the default and what native public servers run; comp servers run 180. Higher is smoother but costs more CPU and bandwidth. Applies to running games at once.");
         });
         ui.add_space(12.0);
-        ui.add_enabled_ui(!live, |ui| card(ui, "Cheat checks", |ui| {
-            segmented(ui, &mut s.cheat_checks, &[(CheatChecks::Off, "Off"), (CheatChecks::Log, "Log"), (CheatChecks::Enforce, "Enforce")]);
-            hint(ui, match s.cheat_checks {
-                CheatChecks::Off => "Clients' shots, hits and movement aren't checked.",
-                CheatChecks::Log => "Impossible damage, fire rate, hits far from their target, hits through walls, speed over 100 m/s and disc throws over 18.95 m/s are written to the server log. Nothing is changed.",
-                CheatChecks::Enforce => "As Log, and impossible damage is capped, shots over the fire rate are dropped and hits far from their target do nothing. Hits through walls, speed and throws are only logged.",
-            });
-        }));
-        ui.add_space(12.0);
-        ui.add_enabled_ui(!live, |ui| card(ui, "Game modes", |ui| {
-            segmented(ui, &mut s.mode_choice, &[(ModeChoice::All, "All"), (ModeChoice::OnlyOne, "Only one"), (ModeChoice::Exclude, "Exclude")]);
-            match s.mode_choice {
-                ModeChoice::All => hint(ui, "Every mode can be hosted."),
-                ModeChoice::OnlyOne => {
-                    let label = MODES.iter().find(|(n, _)| *n == s.only_mode).map_or("Pick a mode", |(_, l)| *l);
-                    egui::ComboBox::from_id_salt("only").selected_text(label).width(240.0).show_ui(ui, |ui| {
-                        for (n, l) in MODES {
-                            ui.selectable_value(&mut s.only_mode, n.to_string(), *l);
-                        }
-                    });
+        ui.add_enabled_ui(!live, |ui| {
+            card(ui, "Game modes", |ui| {
+                segmented(ui, &mut s.mode_choice, &[(ModeChoice::All, "All"), (ModeChoice::OnlyOne, "Only one"), (ModeChoice::Exclude, "Exclude")]);
+                match s.mode_choice {
+                    ModeChoice::All => hint(ui, "Every mode can be hosted."),
+                    ModeChoice::OnlyOne => {
+                        let label = MODES.iter().find(|(n, _)| *n == s.only_mode).map_or("Pick a mode", |(_, l)| *l);
+                        egui::ComboBox::from_id_salt("only").selected_text(label).width(240.0).show_ui(ui, |ui| {
+                            for (n, l) in MODES {
+                                ui.selectable_value(&mut s.only_mode, n.to_string(), *l);
+                            }
+                        });
+                    }
+                    ModeChoice::Exclude => chips(ui, MODES, &mut s.excluded_modes),
                 }
-                ModeChoice::Exclude => chips(ui, MODES, &mut s.excluded_modes),
+            });
+            ui.add_space(12.0);
+            card(ui, "Maps", |ui| {
+                hint(ui, "Click a map to exclude it.");
+                chips(ui, MAPS, &mut s.excluded_maps);
+            });
+            if live {
+                hint(ui, "Modes and maps can be changed while the server is stopped.");
             }
-            ui.add_space(8.0);
-            ui.label(RichText::new("Maps").strong());
-            chips(ui, MAPS, &mut s.excluded_maps);
-            hint(ui, "Click a map to exclude it.");
-        }));
+        });
         // A running server switches its games to the new rate at once.
         if self.setup.frame_hz != hz_before {
             self.send_frame_hz(self.setup.frame_hz);
@@ -1374,50 +1500,171 @@ impl App {
         }
     }
 
-    fn header(&mut self, ui: &mut egui::Ui, live: bool, problems: &[String]) {
-        let found = find_server().is_some();
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new("Echo Server Launcher").size(22.0).strong());
-                ui.label(RichText::new("Host Echo VR game servers for EchoRelay or Nakama").color(MUTED));
-            });
-            ui.add_space(16.0);
-            let n = settings::changed_count(&self.setup.balance);
-            let label = if n > 0 { format!("Settings ({n})") } else { "Settings".into() };
-            segmented(ui, &mut self.page, &[(Page::Server, "Server"), (Page::Servers, "Servers"), (Page::Settings, label.as_str())]);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    /// Settings: the connection (folded once set up), server options, look.
+    fn settings_page(&mut self, ui: &mut egui::Ui, live: bool) {
+        let ok = matches!(self.setup.parse(), Parsed::Ok(_));
+        card(ui, "Connection", |ui| {
+            if self.edit_connection || !ok {
+                ui.add_enabled_ui(!live, |ui| {
+                    self.config_section(ui);
+                    ui.add_space(8.0);
+                    self.network_section(ui);
+                });
+                if ok && ui.button("Done").clicked() {
+                    self.edit_connection = false;
+                    self.save();
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let backend = match self.setup.parse() {
+                            Parsed::Ok(u) => redact(&u),
+                            _ => String::new(),
+                        };
+                        ui.label(RichText::new(format!("✔  {backend}")).color(c_green()));
+                        let reach = if self.setup.playit { "playit.gg".to_string() } else if self.setup.upnp { "open ports (UPnP)".into() } else { "open ports".into() };
+                        hint(ui, &format!("UDP {}–{} · {} · region {}", self.setup.udp_port, self.setup.udp_last(), reach, self.setup.region.trim()));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let edit = ui.add_enabled(!live, egui::Button::new("Edit"));
+                        if edit.on_disabled_hover_text("Stop the server to change the connection").clicked() {
+                            self.edit_connection = true;
+                        }
+                    });
+                });
+            }
+        });
+        ui.add_space(12.0);
+        let s = &mut self.setup;
+        ui.add_enabled_ui(!live, |ui| {
+            card(ui, "Server options", |ui| {
+                let opt = |ui: &mut egui::Ui, on: &mut bool, title: &str, help: &str| {
+                    ui.checkbox(on, RichText::new(title).strong());
+                    ui.indent(title, |ui| hint(ui, help));
+                };
+                opt(ui, &mut s.echocombat, "EchoCombat", "Answers the EchoCombat mod. Off, players with the mod get stock Combat: its new gear is hidden.");
+                opt(ui, &mut s.event_drive, "Faster player updates", "Sends other players' movement as it arrives instead of waiting for the next game frame: about half the delay, and more even. Each player gets about 40% more packets.");
+                opt(ui, &mut s.allow_8v8, "Allow 8v8", "Up to 8 players a team instead of 5. The 6th to 8th share their team's five spawn points, and the in-game scoreboard may only list five a team.");
+                opt(ui, &mut s.debug_log, "Debug logging", "Logs everything: every grab, shot, explosion, gear use, ping and packet summary. Off, the log keeps to what matters: players joining and leaving, matches, goals, kills, the backend and errors. Only for tracking down a problem: it fills the log fast.");
+                ui.add_space(4.0);
+                ui.label(RichText::new("Cheat checks").strong());
+                segmented(ui, &mut s.cheat_checks, &[(CheatChecks::Off, "Off"), (CheatChecks::Log, "Log"), (CheatChecks::Enforce, "Enforce")]);
+                hint(ui, match s.cheat_checks {
+                    CheatChecks::Off => "Clients' shots, hits and movement aren't checked.",
+                    CheatChecks::Log => "Impossible damage, fire rate, hits far from their target, hits through walls, speed over 100 m/s and disc throws over 18.95 m/s are written to the server log. Nothing is changed.",
+                    CheatChecks::Enforce => "As Log, and impossible damage is capped, shots over the fire rate are dropped and hits far from their target do nothing. Hits through walls, speed and throws are only logged.",
+                });
                 if live {
-                    if ui.add(big_button("⏹  Stop", Color32::from_rgb(200, 70, 75))).clicked() {
-                        self.stop();
-                    }
-                    pill(ui, "Running", GREEN);
-                    if ui.button("Hide to tray").on_hover_text("The servers keep running; click the tray icon to come back.").clicked() {
-                        self.hide_to_tray(ui.ctx());
-                    }
-                } else {
-                    let ready = problems.is_empty() && found;
-                    if ui.add_enabled(ready, big_button("▶  Start", if ready { ACCENT } else { RAISED })).clicked() {
-                        self.start();
-                    }
-                    pill(ui, "Stopped", MUTED);
+                    hint(ui, "These apply at the next start.");
                 }
             });
         });
-        let mut notes: Vec<String> = problems.to_vec();
-        if !found {
-            notes.push(format!("{} not found next to the launcher.", server_exe_name()));
-        }
-        if !live && !notes.is_empty() {
-            ui.add_space(6.0);
-            for n in notes {
-                ui.label(RichText::new(format!("⚠  {n}")).color(AMBER));
+        ui.add_space(12.0);
+        card(ui, "Appearance", |ui| {
+            let before = self.setup.theme;
+            segmented(ui, &mut self.setup.theme, &[(Theme::Dark, "🌙  Dark"), (Theme::Light, "☀  Light")]);
+            if self.setup.theme != before {
+                style(ui.ctx(), self.setup.theme);
+                self.save();
             }
-        } else if !self.status.is_empty() {
-            ui.add_space(4.0);
-            ui.label(RichText::new(&self.status).color(MUTED));
+        });
+        ui.add_space(12.0);
+        card(ui, "Updates", |ui| self.update_row(ui, live));
+    }
+
+    /// Home: start or stop, what is running, the log.
+    fn home(&mut self, ui: &mut egui::Ui, live: bool, problems: &[String]) {
+        let found = find_server().is_some();
+        card(ui, "Server", |ui| {
+            ui.horizontal(|ui| {
+                let (state, color) = if live { ("Running", c_green()) } else { ("Stopped", c_muted()) };
+                ui.label(RichText::new(state).size(22.0).strong().color(color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if live {
+                        if ui.add(big_button("⏹  Stop", c_red())).clicked() {
+                            self.stop();
+                        }
+                        if ui.button("Hide to tray").on_hover_text("The servers keep running; click the tray icon to come back.").clicked() {
+                            self.hide_to_tray(ui.ctx());
+                        }
+                    } else {
+                        let ready = problems.is_empty() && found;
+                        if ui.add_enabled(ready, big_button("▶  Start", if ready { c_accent() } else { c_raised() })).clicked() {
+                            self.start();
+                        }
+                    }
+                });
+            });
+            let s = &self.setup;
+            hint(ui, &format!("{} game server{} · {} Hz · UDP {}–{}", s.game_count(), if s.game_count() == 1 { "" } else { "s" }, s.frame_hz, s.udp_port, s.udp_last()));
+            let mut notes: Vec<String> = problems.to_vec();
+            if !found {
+                notes.push(format!("{} not found next to the launcher.", server_exe_name()));
+            }
+            if !live && !notes.is_empty() {
+                for n in notes {
+                    ui.label(RichText::new(format!("⚠  {n}")).color(c_amber()));
+                }
+            } else if !self.status.is_empty() {
+                ui.label(RichText::new(&self.status).color(c_muted()));
+            }
+        });
+        ui.add_space(12.0);
+        card(ui, "Matches", |ui| self.servers_ui(ui, live));
+        if self.shared.running.lock().expect("running").is_some() {
+            ui.add_space(12.0);
+            card(ui, "Server log", |ui| {
+                ui.horizontal(|ui| {
+                    hint(ui, "Also saved to the logs folder next to the launcher.");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Clear").clicked() {
+                            self.log.lock().expect("log").clear();
+                        }
+                    });
+                });
+                egui::Frame::default().fill(c_field()).corner_radius(8).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                    ui.set_height(260.0);
+                    self.log_view(ui);
+                });
+            });
         }
-        self.update_row(ui, live);
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, live: bool) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(APP_NAME).size(20.0).strong());
+            ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).size(12.5).color(c_muted()));
+            ui.add_space(14.0);
+            if self.setup.configured {
+                let n = settings::changed_count(&self.setup.balance);
+                let balance = if n > 0 { format!("Balance ({n})") } else { "Balance".into() };
+                let before = self.page;
+                segmented(ui, &mut self.page, &[(Page::Home, "Home"), (Page::Games, "Games"), (Page::Balance, balance.as_str()), (Page::Settings, "Settings")]);
+                // The connection folds away again until next opened.
+                if self.page != before {
+                    self.edit_connection = false;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (icon, tip, next) = match self.setup.theme {
+                    Theme::Dark => ("☀", "Light mode", Theme::Light),
+                    Theme::Light => ("🌙", "Dark mode", Theme::Dark),
+                };
+                if ui.add(egui::Button::new(RichText::new(icon).size(16.0)).corner_radius(20).min_size(egui::vec2(32.0, 30.0))).on_hover_text(tip).clicked() {
+                    self.setup.theme = next;
+                    style(ui.ctx(), next);
+                    self.save();
+                }
+                if self.setup.configured {
+                    if live {
+                        pill(ui, "Running", c_green());
+                    } else {
+                        pill(ui, "Stopped", c_muted());
+                    }
+                }
+            });
+        });
     }
 }
 
@@ -1449,7 +1696,7 @@ impl App {
         let row = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
         egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show_rows(ui, row, log.len(), |ui, range| {
             for l in log.range(range) {
-                let c = if l.contains("ERROR") { RED } else if l.contains("WARN") { AMBER } else { Color32::from_rgb(170, 176, 192) };
+                let c = if l.contains("ERROR") { c_red() } else if l.contains("WARN") { c_amber() } else { pal().log };
                 ui.label(RichText::new(l).monospace().color(c));
             }
         });
@@ -1532,52 +1779,47 @@ impl eframe::App for App {
         let problems = self.setup.problems();
 
         egui::TopBottomPanel::top("header")
-            .frame(egui::Frame::default().fill(CARD).inner_margin(egui::Margin::symmetric(24, 16)).stroke(egui::Stroke::new(1.0_f32, BORDER)))
-            .show(ctx, |ui| self.header(ui, live, &problems));
+            .frame(egui::Frame::default().fill(c_card()).inner_margin(egui::Margin::symmetric(20, 12)).stroke(egui::Stroke::new(1.0_f32, c_border())))
+            .show(ctx, |ui| self.header(ui, live));
 
-        if self.shared.running.lock().expect("running").is_some() {
-            egui::TopBottomPanel::bottom("log")
-                .resizable(true)
-                .default_height(220.0)
-                .min_height(80.0)
-                .frame(egui::Frame::default().fill(FIELD).inner_margin(egui::Margin::symmetric(24, 12)).stroke(egui::Stroke::new(1.0_f32, BORDER)))
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("SERVER LOG").size(12.0).strong().extra_letter_spacing(1.2).color(MUTED));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Clear").clicked() {
-                                self.log.lock().expect("log").clear();
-                            }
-                        });
-                    });
-                    self.log_view(ui);
-                });
-        }
-
-        egui::CentralPanel::default().frame(egui::Frame::default().fill(BG).inner_margin(egui::Margin::same(20))).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::default().fill(c_bg()).inner_margin(egui::Margin::same(20))).show(ctx, |ui| {
             // Each page keeps its own scroll position.
-            let scroll = match self.page {
-                Page::Settings => "settings-scroll",
-                Page::Servers => "servers-scroll",
-                Page::Server => "server-scroll",
+            let scroll = if self.setup.configured {
+                match self.page {
+                    Page::Home => "home-scroll",
+                    Page::Games => "games-scroll",
+                    Page::Balance => "balance-scroll",
+                    Page::Settings => "settings-scroll",
+                }
+            } else {
+                "first-run-scroll"
             };
             egui::ScrollArea::vertical().id_salt(scroll).auto_shrink([false, false]).show(ui, |ui| {
-                // Locked while the server runs, except the frame rate (it
-                // changes running games at once).
-                if self.page == Page::Settings {
-                    ui.add_enabled_ui(!live, |ui| settings::page(ui, &mut self.settings, &mut self.setup.balance));
-                } else if self.page == Page::Servers {
-                    self.servers_ui(ui, live);
-                } else if ui.available_width() >= 860.0 {
-                    ui.columns(2, |c| {
-                        c[0].add_enabled_ui(!live, |ui| self.connection(ui));
-                        self.games(&mut c[1], live);
+                // A readable column on wide windows.
+                let w = ui.available_width().min(900.0);
+                let pad = (ui.available_width() - w) / 2.0;
+                ui.horizontal(|ui| {
+                    ui.add_space(pad);
+                    ui.vertical(|ui| {
+                        ui.set_width(w);
+                        if !self.setup.configured {
+                            self.first_run(ui);
+                            return;
+                        }
+                        match self.page {
+                            Page::Home => self.home(ui, live, &problems),
+                            Page::Games => self.games(ui, live),
+                            // Locked while the server runs.
+                            Page::Balance => {
+                                if live {
+                                    hint(ui, "Stop the server to change the balance.");
+                                }
+                                ui.add_enabled_ui(!live, |ui| settings::page(ui, &mut self.settings, &mut self.setup.balance));
+                            }
+                            Page::Settings => self.settings_page(ui, live),
+                        }
                     });
-                } else {
-                    ui.add_enabled_ui(!live, |ui| self.connection(ui));
-                    ui.add_space(12.0);
-                    self.games(ui, live);
-                }
+                });
             });
         });
 
@@ -1602,8 +1844,9 @@ impl eframe::App for App {
 }
 
 fn options() -> eframe::NativeOptions {
+    let icon = egui::IconData { rgba: include_bytes!("../assets/icon-128.rgba").to_vec(), width: 128, height: 128 };
     #[allow(unused_mut)]
-    let mut viewport = egui::ViewportBuilder::default().with_title("Echo Server Launcher").with_inner_size([1060.0, 780.0]).with_min_inner_size([560.0, 480.0]);
+    let mut viewport = egui::ViewportBuilder::default().with_title(APP_NAME).with_icon(std::sync::Arc::new(icon)).with_inner_size([1060.0, 780.0]).with_min_inner_size([560.0, 480.0]);
     // Debug builds only: where the window opens (`x,y`), for testing.
     #[cfg(debug_assertions)]
     if let Some((x, y)) = std::env::var("ERS_LAUNCHER_POS").ok().and_then(|v| {
@@ -1616,7 +1859,7 @@ fn options() -> eframe::NativeOptions {
 }
 
 fn run(options: eframe::NativeOptions) -> eframe::Result<()> {
-    eframe::run_native("Echo Server Launcher", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native(APP_NAME, options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
 /// The launcher has no console on Windows, so failures are written next to
@@ -1630,7 +1873,7 @@ fn report(msg: &str) {
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
         let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-        let (text, title) = (w(msg), w("Echo Server Launcher"));
+        let (text, title) = (w(msg), w(APP_NAME));
         // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call.
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
     }

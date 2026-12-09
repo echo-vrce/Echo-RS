@@ -2,7 +2,7 @@
 //!
 //! From a native recording (`captures/native-match-20261116`). A
 //! `SR15NetPhysicsSimStateEvent` for one of the lobby's object sets is
-//! `[owner u32][set id u32][time µs u32][0 u32][records * 80 u32][0 u32]`
+//! `[owner u32][set id u32][time µs u64: the frame's][records * 80 u32][0 u32]`
 //! then one 284-bit record per object, bit-packed, padded to 8 bytes:
 //!
 //! | bits | |
@@ -530,12 +530,12 @@ impl Props {
         }
         match sym {
             FURY_ENGINE_ON if self.entry(FURY_CONTROLLER).is_some_and(|c| c.owner == Some(from)) => {
-                tracing::info!(%from, "Fury: engine on");
+                tracing::debug!(%from, "Fury: engine on");
                 self.pilot = Some(from);
                 self.set_var(VAR_FURY_ENGINE, 1);
             }
             FURY_ENGINE_OFF if self.pilot == Some(from) => {
-                tracing::info!(%from, "Fury: engine off");
+                tracing::debug!(%from, "Fury: engine off");
                 self.engine_off();
             }
             _ => {}
@@ -791,7 +791,7 @@ impl Props {
                 let mut b = vec![0u8; bits.div_ceil(64) * 8];
                 b[..4].copy_from_slice(&[0xff; 4]);
                 b[4..8].copy_from_slice(&s.id.to_le_bytes());
-                b[8..12].copy_from_slice(&(now_us as u32).to_le_bytes());
+                b[8..16].copy_from_slice(&now_us.to_le_bytes());
                 b[16..20].copy_from_slice(&(mine.len() as u32 * COUNT_UNIT).to_le_bytes());
                 for (i, r) in mine.iter().enumerate() {
                     for k in 0..RECORD_BITS {

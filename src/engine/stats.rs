@@ -555,7 +555,7 @@ impl DiscTracker {
                     let toward = (at[2] as f32 - f.start[2] as f32) * attack_sign(from_team) > 0.0;
                     let zone = !f.hit && toward && in_save_zone(at, from_team);
                     let save = f.on_goal || zone;
-                    tracing::info!(thrower = from, taker = to, call = if save { "save" } else { "interception" }, on_goal = f.on_goal, save_zone = zone, from_m = ?f.start.map(|v| v / 1000), at_m = ?at.map(|v| v / 1000), "thrown disc taken by the other team");
+                    tracing::debug!(thrower = from, taker = to, call = if save { "save" } else { "interception" }, on_goal = f.on_goal, save_zone = zone, from_m = ?f.start.map(|v| v / 1000), at_m = ?at.map(|v| v / 1000), "thrown disc taken by the other team");
                     if save {
                         self.credits.push((to, Stat::Saves));
                     } else {
@@ -564,7 +564,7 @@ impl DiscTracker {
                     }
                 }
                 (false, None) => {
-                    tracing::info!(from, taker = to, at_m = ?at.map(|v| v / 1000), "disc taken from the other team with no throw in flight: steal");
+                    tracing::debug!(from, taker = to, at_m = ?at.map(|v| v / 1000), "disc taken from the other team with no throw in flight: steal");
                     self.credits.push((to, Stat::Steals));
                     self.loose_pickup(t_us, to, to_team);
                 }

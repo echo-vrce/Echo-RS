@@ -1,6 +1,6 @@
 [package]
 name = "echo-server-launcher"
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 description = "Desktop launcher for echo-rust-server: pick servers, ports, frame rate, modes and maps, then start and watch them."
 license = "MIT"
@@ -8,6 +8,10 @@ license = "MIT"
 [[bin]]
 name = "echo-server-launcher"
 path = "src/main.rs"
+
+[build-dependencies]
+# The .exe's icon and name on Windows.
+winresource = "0.1"
 
 [dependencies]
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }

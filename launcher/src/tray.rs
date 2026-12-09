@@ -102,20 +102,9 @@ impl Bridge {
     }
 }
 
-/// A 32x32 round icon in the launcher's accent colour, as RGBA.
+/// The launcher's 32x32 icon, as RGBA (`assets/icon.png`, scaled).
 fn icon_rgba() -> Vec<u8> {
-    let mut v = Vec::with_capacity(32 * 32 * 4);
-    for y in 0..32 {
-        for x in 0..32 {
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-            let d = (dx * dx + dy * dy).sqrt();
-            let a = ((15.5 - d).clamp(0.0, 1.0) * 255.0) as u8;
-            let inner = d < 6.0;
-            let (r, g, b) = if inner { (255, 255, 255) } else { (88, 140, 255) };
-            v.extend_from_slice(&[r, g, b, a]);
-        }
-    }
-    v
+    include_bytes!("../assets/icon-32.rgba").to_vec()
 }
 
 /// The tray icon, alive while the app keeps it.
@@ -155,7 +144,7 @@ pub fn create(bridge: Arc<Bridge>) -> Result<Tray, String> {
 
     let icon = Icon::from_rgba(icon_rgba(), 32, 32).map_err(|e| e.to_string())?;
     let tray = TrayIconBuilder::new()
-        .with_tooltip("Echo Server Launcher (servers running)")
+        .with_tooltip(format!("{} (servers running)", super::APP_NAME))
         .with_icon(icon)
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
@@ -175,7 +164,7 @@ impl ksni::Tray for LinuxTray {
         "echo-server-launcher".into()
     }
     fn title(&self) -> String {
-        "Echo Server Launcher".into()
+        super::APP_NAME.into()
     }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         // RGBA -> ARGB.

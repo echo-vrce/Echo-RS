@@ -3,6 +3,65 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.4.9 (2026-12-09)
+
+### Launcher
+- Renamed Echo-RS, with a new icon on the window, the taskbar, the tray and
+  the .exe itself. The file is still `echo-server-launcher.exe`, so updates
+  and shortcuts keep working.
+- A simpler window with four tabs:
+  - **Home:** Start/Stop, the running matches and the server log.
+  - **Games:** how many servers, the frame rate, modes and maps.
+  - **Balance.**
+  - **Settings:** the connection, server options, appearance and updates.
+- The first time it opens, it asks for the backend config, how players reach
+  you and how many game servers to run.
+- After that the connection stays folded away in Settings until you click
+  Edit, and folds again when you leave the page. Setups saved with a working
+  config skip the first-run screen.
+- Light and dark mode: the sun/moon button in the header, or under
+  Settings → Appearance.
+- Corrected wording:
+  - "Faster player updates" is no longer called experimental or untried.
+  - The frame rate's default is 120 Hz, not 20.
+  - Balance changes reach combat matches too.
+- A quieter server log. Normally it keeps to what matters: the server
+  starting, the backend, players joining and leaving, matches, goals, kills,
+  link quality and problems.
+  - Every explosion, gear use, pillar, disc grab and loadout save now only
+    shows with Debug logging on.
+  - Debug logging now covers the whole server, not just the match code.
+- A setup file saved with a byte-order mark (by some text editors) loads
+  instead of being ignored.
+
+### Fixes
+- Combat: everyone sees everyone's guns again. Each map's gear stands have
+  two replicated vars that native's server sets as guns are taken, holstered,
+  drawn and put back; ours never set them in a match, so other players' guns
+  stayed hidden. Fission's are native's; Gauss, Dyson and Combustion's come
+  from their captured baselines.
+- The payload moves on every client again. Its physics frames carried only the
+  low 32 bits of the server's clock (the PC's uptime), so once the PC had been
+  up over about 72 minutes clients ignored them: the payload stood still at
+  0 m while the server pushed it on. Lobby props had the same cut.
+- ARC MINE works as native's. It is live as soon as its owner's game says it
+  is armed. The server's own state, which we sent 3.26 s after that, is
+  native's "set off": we sent it with nobody near, so the mine went off on
+  screen with no stun, then stunned whoever walked over it later. It now goes
+  out as an enemy comes near, the stun follows 1 s later, and each victim gets
+  native's after-hit 1.27 s after that. A chained mine sends it too.
+- Fission: all eight end-game pillars move. 0x101, 0x102 and 0x107 had no
+  var; theirs come from the same handle hash the other five follow exactly.
+- METEOR splash hits as hard and as far as native's. It is measured to each
+  body part's surface, not its centre (0.5 m out). Native matches mostly gave
+  the full 40, or 28 on an arm and 20 on a leg; ours gave falloff values and
+  never a full 40 on an enemy. The reach now ends at about 2.25 m from the
+  body (native: hit at 2.27, missed at 2.34), where ours stopped at 2.05.
+- METEOR, COMET and DETONATOR blasts are measured against the victim where
+  the thrower's game drew them, 100 ms behind their latest update, as well
+  as by ping. On a LAN, ping is about 0, so blasts at a running player's edge
+  missed.
+
 ## 0.4.8 (2026-12-08)
 
 ### Fixes

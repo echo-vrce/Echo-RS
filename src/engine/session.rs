@@ -1666,7 +1666,7 @@ fn loadout_save(lobby: &str, p: &Peer, why: &str) -> Option<pb::Envelope> {
         warn!(slot, "could not read a changed loadout");
         return None;
     };
-    info!(slot, entrant = %p.entrant_id, items = inst.items.len(), why, "saving loadout to the backend");
+    debug!(slot, entrant = %p.entrant_id, items = inst.items.len(), why, "saving loadout to the backend");
     Some(env(Em::GameServerSaveLoadout(pb::GameServerSaveLoadoutMessage {
         lobby_session_id: lobby.to_string(),
         entrant_id: p.entrant_id.to_string(),
@@ -2112,7 +2112,7 @@ impl Session {
             return;
         }
         if self.balance_wait.remove(&addr).is_some() {
-            info!(%addr, "EchoCombat seen while its game waited: its gear tables");
+            debug!(%addr, "EchoCombat seen while its game waited: its gear tables");
             self.send_balance(addr);
             return;
         }
@@ -2121,7 +2121,7 @@ impl Session {
         }
         let data = self.info.data();
         if let Some((_, body)) = captured().balance.iter().find(|(l, _)| *l == data) {
-            info!(%addr, "EchoCombat seen: its gear tables");
+            debug!(%addr, "EchoCombat seen: its gear tables");
             self.reliable_to(addr, BALANCE_UPDATE, body);
         }
     }
@@ -2138,7 +2138,7 @@ impl Session {
                 let body = body.clone();
                 self.reliable_to(to, BALANCE_UPDATE, &body);
                 if stock {
-                    info!(%to, "no EchoCombat seen: stock gear tables");
+                    debug!(%to, "no EchoCombat seen: stock gear tables");
                     self.stock_balance.insert(to);
                 }
             }
@@ -2181,8 +2181,15 @@ impl Session {
         let o = self.gear.finish(o);
         // A gear station's bit cleared (the gun put back, or the player
         // gone): native's level script shows the station's gun again.
-        if self.social && o.ty == super::gear::SET_BITS && o.body.len() == 8 && o.body[0] & 1 == 0 {
-            self.props.station_freed(u32::from_le_bytes(o.body[4..8].try_into().expect("4")));
+        if o.ty == super::gear::SET_BITS && o.body.len() == 8 && o.body[0] & 1 == 0 {
+            let index = u32::from_le_bytes(o.body[4..8].try_into().expect("4"));
+            if self.social {
+                self.props.station_freed(index);
+            }
+            // A match's stands the same (native Fission).
+            if let Some(c) = self.combat.as_mut() {
+                c.station_freed(index);
+            }
         }
         match o.to {
             To::Sender => self.reliable_to(from, o.ty, &o.body),
@@ -2335,7 +2342,7 @@ impl Session {
                         let asked = self.parked_loadouts.iter().any(|(_, s)| *s == want);
                         self.parked_loadouts.push((from, want));
                         if let Some(o) = owner.filter(|o| *o != from && !asked) {
-                            info!(asker = %from, owner = %o, slot = want, "loadout not known: asking its owner");
+                            debug!(asker = %from, owner = %o, slot = want, "loadout not known: asking its owner");
                             self.reliable_to(o, LOADOUT_REQUEST, d);
                         }
                     }
@@ -2366,7 +2373,7 @@ impl Session {
             // during a goal) still sent stuns: dropped here, where native's
             // cease fire would have stopped them.
             STUN if reliable && self.cease_fire_for(from) => {
-                info!(%from, body = %hex_str(d), "stun during a cease fire (not relayed)");
+                debug!(%from, body = %hex_str(d), "stun during a cease fire (not relayed)");
             }
             STUN if reliable => {
                 self.on_stun(from, d);
@@ -2527,7 +2534,7 @@ impl Session {
                     if holder && self.arena.frozen.is_none() && !self.arena.server_disc {
                         self.arena.disc_heard = Instant::now();
                         if std::mem::take(&mut self.arena.delegated) {
-                            info!(slot = owner, "abandoned disc: the player's client took it over and simulates it");
+                            debug!(slot = owner, "abandoned disc: the player's client took it over and simulates it");
                         }
                         let mut f = d.to_vec();
                         f[24] = (f[24] & 0xf0) | (self.arena.disc_resets & 0xf) as u8;
@@ -2688,7 +2695,7 @@ impl Session {
         p.requested_team = requested;
         p.stage = Stage::AwaitingAccept;
         let eid = p.entrant_id;
-        info!(%from, slot, entrant = %eid, "join request");
+        debug!(%from, slot, entrant = %eid, "join request");
         self.fleet_out.push(env(Em::LobbyEntrantConnected(pb::LobbyEntrantsConnectedMessage {
             lobby_session_id: self.info.lobby.to_string(),
             entrant_ids: vec![eid.to_string()],
@@ -2897,7 +2904,7 @@ impl Session {
                 p.loadout_unreadable_logged = true;
                 warn!(%from, len = d.len(), body = %hex_str(&d[..d.len().min(160)]), "loadout not in the known layout: shown to others but not saved");
             } else if d.len() != 452 && p.loadout.is_none() {
-                info!(%from, len = d.len(), "loadout of a non-PC length");
+                debug!(%from, len = d.len(), "loadout of a non-PC length");
             }
             // A change after the first one is the player editing their cosmetics.
             if p.loadout.as_deref().is_some_and(|old| old != d) {
@@ -3101,7 +3108,7 @@ impl Session {
                 // thrower touched it again. Only something in a hand is kept.
                 true
             } else if goalie {
-                info!(%from, owner = e.owner, "goalie ping advantage: the defender's grab wins");
+                debug!(%from, owner = e.owner, "goalie ping advantage: the defender's grab wins");
                 true
             } else if believed == u32::MAX {
                 e.owner == u32::MAX && (self.arena_level || (e.generation & 0xf) != 0xf)
@@ -3160,7 +3167,7 @@ impl Session {
                 // headbutted disc never moved for them until the next grab.
                 if self.arena.server_disc && self.arena.frozen.is_none() {
                     self.arena.server_disc = false;
-                    info!(handle = new_owner, resets = self.arena.disc_resets, "disc granted: server stops publishing it");
+                    debug!(handle = new_owner, resets = self.arena.disc_resets, "disc granted: server stops publishing it");
                 }
             }
             let ent = self.touch.get_mut(&key).expect("inserted");
@@ -3252,7 +3259,7 @@ impl Session {
         reply[0x18..0x1a].copy_from_slice(&u16::from(generation & 0xf).to_le_bytes());
         reply[0x1a..0x1c].copy_from_slice(&seq.to_le_bytes());
         self.reliable_to(to, TOUCH_GRANTED, &reply);
-        info!(from = holder, to = handle, resets = self.arena.disc_resets, "abandoned disc: handed to another player's client to simulate");
+        debug!(from = holder, to = handle, resets = self.arena.disc_resets, "abandoned disc: handed to another player's client to simulate");
         true
     }
 
@@ -3306,7 +3313,7 @@ impl Session {
         let rtt = self.peers.get(&from).and_then(|p| p.rtt_us());
         let held = self.arena.holder_state.as_deref().is_some_and(|h| h[25] & 0xf == 2);
         let view_behind_ms = self.arena.holder_state.as_deref().map(|h| (u32::from_le_bytes([h[8], h[9], h[10], h[11]]).wrapping_sub(seen) as i32) / 1000);
-        info!(from = prev & 0xffff, to = to & 0xffff, held, catcher_rtt_ms = ?rtt.map(|u| u / 1000), ?view_behind_ms, disc_at = ?self.arena.disc_at, "disc taken from another player");
+        debug!(from = prev & 0xffff, to = to & 0xffff, held, catcher_rtt_ms = ?rtt.map(|u| u / 1000), ?view_behind_ms, disc_at = ?self.arena.disc_at, "disc taken from another player");
         let Some(rtt) = rtt else { return };
         let half = Duration::from_micros(u64::from(rtt.min(TAKEOVER_MAX_RTT_US) / 2));
         self.arena.takeover = Some(Takeover { from: prev, to, generation, touched_at: now.checked_sub(half).unwrap_or(now), until: now + TAKEOVER_WINDOW });
@@ -3348,7 +3355,7 @@ impl Session {
                 self.arena.disc_resets = (t.generation + 1) % DISC_COUNTS;
             }
             self.arena.takeover = None;
-            info!(scorer = handle & 0xffff, catcher = t.to & 0xffff, resets = self.arena.disc_resets, "lag compensation: the disc was in the goal before it was caught; the goal stands");
+            debug!(scorer = handle & 0xffff, catcher = t.to & 0xffff, resets = self.arena.disc_resets, "lag compensation: the disc was in the goal before it was caught; the goal stands");
         }
     }
 
@@ -3417,13 +3424,13 @@ impl Session {
                 e.owner = handle;
                 e.held = false;
             }
-            info!(slot = owner, resets = self.arena.disc_resets, "disc taken without a grab (headbutt?): others snap to it");
+            debug!(slot = owner, resets = self.arena.disc_resets, "disc taken without a grab (headbutt?): others snap to it");
         }
         self.arena.client_resets = Some(client_count);
         self.arena.disc_owner = handle;
         if self.arena.server_disc && (self.arena.phase == Phase::Playing || free_play) {
             self.arena.server_disc = false;
-            info!(slot = owner, "player took the disc; server stops publishing it");
+            debug!(slot = owner, "player took the disc; server stops publishing it");
         }
         if self.arena.phase != Phase::Playing {
             // Free play: where the disc is, should its holder leave.
@@ -3648,7 +3655,7 @@ impl Session {
             self.relay_reliable(from, ENTRANT_DATA, &status, true);
         }
         if first {
-            info!(%from, "spawned: other players' bodies now sent to it");
+            debug!(%from, "spawned: other players' bodies now sent to it");
         }
         let others: Vec<Vec<u8>> = self
             .peers
@@ -3684,7 +3691,7 @@ impl Session {
         }
         p.last_stun = Some(Instant::now());
         p.stats.add(Stat::Stuns, 1);
-        info!(%from, slot = ?p.slot, stuns = p.stats.get(Stat::Stuns), len = d.len(), body = %hex_str(d), "stun");
+        debug!(%from, slot = ?p.slot, stuns = p.stats.get(Stat::Stuns), len = d.len(), body = %hex_str(d), "stun");
         self.arena.announce_stun();
     }
 
@@ -4053,7 +4060,7 @@ impl Session {
         }
         g.sort_unstable();
         let at = |q: usize| f64::from(g[(g.len() - 1) * q / 100]) / 1000.0;
-        info!(
+        debug!(
             frames = g.len() + 1,
             gap_p50_ms = format_args!("{:.2}", at(50)),
             gap_p5_ms = format_args!("{:.2}", at(5)),
@@ -4167,7 +4174,7 @@ impl Session {
                         // Packets this player got per second, and how long
                         // others' state waited here before going to them.
                         let w = p.t.window();
-                        info!(
+                        debug!(
                             slot = s,
                             ping_ms = ms,
                             jitter_ms = p.t.jitter_us() / 1000,
@@ -4621,7 +4628,7 @@ impl Session {
                     self.arena.countdown_running = secs > 0.0;
                 }
                 Act::Phase(ph) => {
-                    info!(phase = ?ph, "arena phase");
+                    debug!(phase = ?ph, "arena phase");
                     self.arena.phase = ph;
                     if ph == Phase::Playing {
                         self.arena.play_began = Some(Instant::now());
@@ -4656,7 +4663,7 @@ impl Session {
                         // only move to the spawn if the count moves on too.
                         if self.arena.frozen.is_some() {
                             self.arena.bump_resets();
-                            info!(resets = self.arena.disc_resets, "goal pin released: disc to its spawn");
+                            debug!(resets = self.arena.disc_resets, "goal pin released: disc to its spawn");
                         }
                         self.arena.frozen = None;
                         self.arena.parked = None;
@@ -4824,10 +4831,10 @@ impl Session {
                     // says nothing either, the server parks it next time.
                 } else if !untouched && (gone || silent > DISC_SILENCE) {
                     if std::mem::take(&mut self.arena.delegated) {
-                        info!("abandoned disc: the client it was handed to sent nothing");
+                        debug!("abandoned disc: the client it was handed to sent nothing");
                     }
                     self.arena.park_disc();
-                    info!(holder, gone, silent_ms = silent.as_millis() as u64, at = ?self.arena.parked, resets = self.arena.disc_resets, "disc holder gone or silent: server holds the disc there");
+                    debug!(holder, gone, silent_ms = silent.as_millis() as u64, at = ?self.arena.parked, resets = self.arena.disc_resets, "disc holder gone or silent: server holds the disc there");
                 }
             }
         }
@@ -5181,7 +5188,7 @@ impl Session {
         if !picks.is_empty() {
             let b = top_awards_msg(&picks);
             let names: Vec<&str> = chosen.iter().map(|&(_, k, _)| k.map_or("mvp", |k| defs[k].0)).collect();
-            info!(mvp = %String::from_utf8_lossy(&picks[0].name), awards = ?names, "combat top awards");
+            debug!(mvp = %String::from_utf8_lossy(&picks[0].name), awards = ?names, "combat top awards");
             for a in self.joined() {
                 self.reliable_to(a, TOP_AWARDS, &b);
             }
@@ -5267,7 +5274,7 @@ impl Session {
             groups.insert(day.clone(), stats.clone());
             groups.insert(week.clone(), stats);
             let delta = serde_json::json!({ "stats": groups });
-            info!(slot = p.slot, xp, won = w, mvp = is_mvp, "combat profile update");
+            debug!(slot = p.slot, xp, won = w, mvp = is_mvp, "combat profile update");
             if let Some([platform, account]) = p.xpid {
                 let mut b = platform.to_le_bytes().to_vec();
                 b.extend_from_slice(&account.to_le_bytes());
@@ -5341,7 +5348,7 @@ impl Session {
             "[prev_player][userid]": prev_id,
             "[was_headbutt]": matches!(g.goal_type, GOAL_HEADBUTT | GOAL_LONG_HEADBUTT),
         });
-        info!(goal_type, team, "goal log to the backend");
+        debug!(goal_type, team, "goal log to the backend");
         env(Em::RemoteLogSetV3(pb::SnsRemoteLogSetV3Message { user_id: None, log_level: 2, logs: vec![log.to_string()] }))
     }
 
@@ -5367,7 +5374,7 @@ impl Session {
                 .to_string(),
             })));
         }
-        info!(players = out.len(), "arena profile updates");
+        debug!(players = out.len(), "arena profile updates");
         self.fleet_out.extend(out);
     }
 
@@ -5413,7 +5420,7 @@ impl Session {
         }
         let m = top_awards_msg(&picks);
         let names: Vec<&str> = chosen.iter().map(|&(_, k, _)| k.map_or("mvp", |k| defs[k].0)).collect();
-        info!(mvp = %String::from_utf8_lossy(&picks[0].name), awards = ?names, "top awards");
+        debug!(mvp = %String::from_utf8_lossy(&picks[0].name), awards = ?names, "top awards");
         for a in self.joined() {
             self.reliable_to(a, TOP_AWARDS, &m);
         }
@@ -5741,7 +5748,7 @@ impl Session {
             } else if self.social {
                 let fight = gear.may_fight(*addr);
                 if p.fight_sent != Some(fight) {
-                    info!(%addr, fight, slot = ?p.slot, genidx = p.genidx, pos = ?gear.body_pos(*addr), "lobby cease fire {}", if fight { "lifted" } else { "on" });
+                    debug!(%addr, fight, slot = ?p.slot, genidx = p.genidx, pos = ?gear.body_pos(*addr), "lobby cease fire {}", if fight { "lifted" } else { "on" });
                 }
                 let changed = p.holds_sent.as_ref() != Some(&holds);
                 if lobby_due || changed || second || !heat_changed.is_empty() {
@@ -5830,7 +5837,7 @@ impl Session {
         if (page, row) == (1, 2) {
             self.send_event(EV_RULES_PANEL_1_2, MOD_RULES_PANEL);
         }
-        info!(page, row, inc, value = self.arena.rules.v[i], changed, "rules press");
+        debug!(page, row, inc, value = self.arena.rules.v[i], changed, "rules press");
     }
 
     /// A rule set through the client's HTTP API. The client sends its whole
@@ -5945,7 +5952,7 @@ impl Session {
                     // Native's server answers with the show event (the
                     // others' guns come on).
                     let outs = c.gear_active();
-                    info!(%from, n = outs.len(), "combat gear active: show sent");
+                    debug!(%from, n = outs.len(), "combat gear active: show sent");
                     self.combat_outs(outs);
                 }
             }
@@ -5971,7 +5978,7 @@ impl Session {
             // too. Ours dropped every one in the lobby, so a client's script
             // never told the others, and only the first player behaved.
             let filter = if d.len() >= 20 { u16::from_le_bytes([d[18], d[19]]) } else { 0 };
-            info!(%from, sym = format_args!("{sym:#018x}"), module = format_args!("{module:#018x}"), handle = u16::from_le_bytes([d[16], d[17]]), filter, "lobby client event");
+            debug!(%from, sym = format_args!("{sym:#018x}"), module = format_args!("{module:#018x}"), handle = u16::from_le_bytes([d[16], d[17]]), filter, "lobby client event");
             if d.len() == 24 && filter == FILTER_ALL_ALT {
                 self.relay_reliable(from, COMPONENT_EVENT, d, false);
             }
@@ -6000,7 +6007,7 @@ impl Session {
         // The terminal sends these on its own module; the client's HTTP API
         // may use another, so any module is accepted (and logged).
         if module != MOD_RULES_PANEL {
-            info!(%from, sym = format_args!("{sym:#018x}"), module = format_args!("{module:#018x}"), "client event off the terminal module");
+            debug!(%from, sym = format_args!("{sym:#018x}"), module = format_args!("{module:#018x}"), "client event off the terminal module");
         }
         // Each button names its team (orange's or blue's terminal, or the
         // API on a team's behalf), so a moderator or spectator can use them.
@@ -6057,7 +6064,7 @@ impl Session {
                 info!(%from, team, button = format_args!("{sym:#018x}"), "private match: restart requested");
                 self.check_team_requests();
             }
-            _ => info!(%from, sym = format_args!("{sym:#018x}"), "unknown terminal button"),
+            _ => debug!(%from, sym = format_args!("{sym:#018x}"), "unknown terminal button"),
         }
     }
 

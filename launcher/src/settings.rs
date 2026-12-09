@@ -8,10 +8,10 @@
 
 use std::sync::OnceLock;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use serde_json::{Map, Value};
 
-use super::{ACCENT, AMBER, BORDER, CARD, FIELD, MUTED, RAISED, TEXT, card, hint, segmented};
+use super::{c_accent, c_amber, c_border, c_card, c_field, c_muted, c_raised, c_text, card, hint, on_accent, segmented};
 
 /// The disc & grab document's file name is unknown; the server takes its id.
 const DISC_GRAB: &str = "e3830436d1d46da9";
@@ -371,7 +371,7 @@ fn rows(ui: &mut egui::Ui, id: &str, list: &[Leaf], label_of: impl Fn(&Leaf) -> 
         for l in list {
             let now = current(changes, l).clone();
             let changed = now != l.default;
-            let name = RichText::new(label_of(l)).color(if changed { ACCENT } else { TEXT });
+            let name = RichText::new(label_of(l)).color(if changed { c_accent() } else { c_text() });
             ui.label(if changed { name.strong() } else { name }).on_hover_text(format!("Default: {}", value_text(&l.default)));
             let mut new = None;
             match &now {
@@ -420,9 +420,9 @@ fn tabs(ui: &mut egui::Ui, names: &[(String, bool)], selected: &mut usize) {
         for (i, (n, dirty)) in names.iter().enumerate() {
             let on = *selected == i;
             let text = if *dirty { format!("{n}  •") } else { n.clone() };
-            let b = egui::Button::new(RichText::new(text).color(if on { Color32::WHITE } else { TEXT }))
-                .fill(if on { ACCENT } else { RAISED })
-                .stroke(egui::Stroke::new(1.0_f32, if on { ACCENT } else { BORDER }))
+            let b = egui::Button::new(RichText::new(text).color(if on { on_accent() } else { c_text() }))
+                .fill(if on { c_accent() } else { c_raised() })
+                .stroke(egui::Stroke::new(1.0_f32, if on { c_accent() } else { c_border() }))
                 .corner_radius(20);
             if ui.add(b).clicked() {
                 *selected = i;
@@ -454,12 +454,12 @@ pub fn page(ui: &mut egui::Ui, st: &mut State, changes: &mut Map<String, Value>)
                     changes.clear();
                 }
                 if n > 0 {
-                    ui.label(RichText::new(format!("{n} changed")).color(AMBER));
+                    ui.label(RichText::new(format!("{n} changed")).color(c_amber()));
                 }
             });
         });
         if st.game == Game::Combat {
-            hint(ui, "Defaults are EchoCombat's tuning, as EchoVRCE's combat servers send it. With EchoCombat off the server sends stock gear values. Combat maps are not hosted yet: these reach players in the social lobby.");
+            hint(ui, "Defaults are EchoCombat's tuning, as EchoVRCE's combat servers send it. With EchoCombat off the server sends stock gear values. They reach players in the social lobby and in combat matches.");
         }
     });
     ui.add_space(12.0);
@@ -489,7 +489,7 @@ pub fn page(ui: &mut egui::Ui, st: &mut State, changes: &mut Map<String, Value>)
 
     if s.tabs {
         let names: Vec<(String, bool)> = s.items.iter().map(|it| (it.name.clone(), dirty(changes, &item_leaves(it)))).collect();
-        egui::Frame::default().fill(FIELD).corner_radius(10).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        egui::Frame::default().fill(c_field()).corner_radius(10).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             tabs(ui, &names, &mut st.item);
         });
@@ -498,9 +498,9 @@ pub fn page(ui: &mut egui::Ui, st: &mut State, changes: &mut Map<String, Value>)
     let idx = if s.tabs { st.item.min(s.items.len().saturating_sub(1)) } else { 0 };
     let Some(it) = s.items.get(idx) else { return };
     let title = if s.tabs { format!("{} · {}", s.title, it.name) } else { s.title.to_string() };
-    egui::Frame::default().fill(CARD).stroke(egui::Stroke::new(1.0_f32, BORDER)).corner_radius(12).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
+    egui::Frame::default().fill(c_card()).stroke(egui::Stroke::new(1.0_f32, c_border())).corner_radius(12).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(title.to_uppercase()).size(12.0).strong().extra_letter_spacing(1.2).color(MUTED));
+        ui.label(RichText::new(title.to_uppercase()).size(12.0).strong().extra_letter_spacing(1.2).color(c_muted()));
         if !s.help.is_empty() {
             hint(ui, s.help);
         }
@@ -513,7 +513,7 @@ pub fn page(ui: &mut egui::Ui, st: &mut State, changes: &mut Map<String, Value>)
             any = true;
             ui.add_space(if p.heading.is_empty() { 4.0 } else { 12.0 });
             if !p.heading.is_empty() {
-                ui.label(RichText::new(&p.heading).strong().color(TEXT));
+                ui.label(RichText::new(&p.heading).strong().color(c_text()));
                 ui.add_space(2.0);
             }
             rows(ui, &format!("rows-{}-{idx}-{n}", s.title), &list, |l| l.label.clone(), changes);
