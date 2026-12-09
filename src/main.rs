@@ -89,7 +89,7 @@ struct Args {
 
     /// Don't answer EchoCombat's VeilNet packets: players' clients then treat
     /// this as a stock server and hide the mod's new gear.
-    #[arg(long, env = "ERS_NO_VEILNET")]
+    #[arg(long, env = "ERS_NO_VEILNET", value_parser = clap::builder::BoolishValueParser::new())]
     no_veilnet: bool,
 
     /// Checks on what clients claim (damage, fire rate, hit positions, speed,
@@ -109,7 +109,7 @@ struct Args {
     public_addr: Vec<String>,
 
     /// Don't ask the router (UPnP) to forward the server's ports.
-    #[arg(long, env = "ERS_NO_UPNP")]
+    #[arg(long, env = "ERS_NO_UPNP", value_parser = clap::builder::BoolishValueParser::new())]
     no_upnp: bool,
 
     /// Balance changes (the launcher's Settings page): JSON `{"<balance file
@@ -143,7 +143,7 @@ struct Args {
     /// Refuse logins without a real password (`auth=` other than CHANGE_ME
     /// in the client's loginservice_host). Without it an account with no
     /// password yet belongs to whoever logs in with its id first.
-    #[arg(long, env = "ERS_REQUIRE_PASSWORD")]
+    #[arg(long, env = "ERS_REQUIRE_PASSWORD", value_parser = clap::builder::BoolishValueParser::new())]
     require_password: bool,
 
     /// Accounts allowed the moderator team, and `-moderateuser` into private
@@ -152,12 +152,12 @@ struct Args {
     moderators: Vec<String>,
 
     /// Give every account only the default cosmetics instead of all of them.
-    #[arg(long, env = "ERS_NO_UNLOCK_ALL")]
+    #[arg(long, env = "ERS_NO_UNLOCK_ALL", value_parser = clap::builder::BoolishValueParser::new())]
     no_unlock_all: bool,
 
     /// Allow up to 8 players a team (8v8) instead of 5. Players past the
     /// fifth share their team's five spawn points.
-    #[arg(long, env = "ERS_ALLOW_8V8")]
+    #[arg(long, env = "ERS_ALLOW_8V8", value_parser = clap::builder::BoolishValueParser::new())]
     allow_8v8: bool,
     /// Players whose voice no one hears, by platform id (`OVR_ORG-123`,
     /// comma-separated). `mute ID` / `unmute ID` on stdin change it live.
@@ -653,6 +653,27 @@ async fn write_status(path: PathBuf) {
         } else {
             warned = false;
         }
+    }
+}
+
+#[cfg(test)]
+/// On/off switches read from the environment (BoolishValueParser) take
+/// 1/0, true/false, yes/no and on/off, not only true/false.
+mod boolish_env_tests {
+    use super::Args;
+    use clap::Parser;
+
+    #[test]
+    fn switches_take_1_0_yes_no_from_the_environment() {
+        for (v, want) in [("1", true), ("true", true), ("yes", true), ("on", true), ("0", false), ("false", false), ("no", false), ("off", false)] {
+            // SAFETY: only this test reads or writes ERS_ALLOW_8V8.
+            unsafe { std::env::set_var("ERS_ALLOW_8V8", v) };
+            let a = Args::try_parse_from(["echo-rust-server"]).unwrap_or_else(|e| panic!("ERS_ALLOW_8V8={v}: {e}"));
+            assert_eq!(a.allow_8v8, want, "ERS_ALLOW_8V8={v}");
+        }
+        unsafe { std::env::remove_var("ERS_ALLOW_8V8") };
+        assert!(!Args::try_parse_from(["echo-rust-server"]).unwrap().allow_8v8);
+        assert!(Args::try_parse_from(["echo-rust-server", "--allow-8v8"]).unwrap().allow_8v8);
     }
 }
 

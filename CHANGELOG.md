@@ -3,6 +3,18 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.5.0 (2026-12-09)
+
+### Fixes
+- `--allow-8v8` now fills matches to 8 a team: the built-in matchmaker
+  still seated only 4 a team in arena and 5 in combat, so extra players
+  were refused or put in another match. Without `--allow-8v8` it seats
+  4 (arena) and 5 (combat) as before. Reported by Coastermaster77.
+- On/off settings given as environment variables (`ERS_ALLOW_8V8`,
+  `ERS_NO_VEILNET`, `ERS_NO_UPNP`, `ERS_REQUIRE_PASSWORD`,
+  `ERS_NO_UNLOCK_ALL`) take 1/0, yes/no and on/off as well as true/false.
+  Before, `ERS_ALLOW_8V8=1` stopped the server from starting.
+
 ## 0.4.9 (2026-12-09)
 
 ### Launcher

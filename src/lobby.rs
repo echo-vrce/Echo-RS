@@ -121,10 +121,12 @@ impl Modes {
 }
 
 /// Seats per team for player teams; spectators/moderators share what remains
-/// of the 16 entrant slots.
-fn team_cap(kind: ModeKind, team: i16) -> usize {
+/// of the 16 entrant slots. With `--allow-8v8` (`eight`) arena and combat
+/// seat 8 a team; without it, native's 4 (arena) and 5 (combat).
+fn team_cap(kind: ModeKind, team: i16, eight: bool) -> usize {
     match (kind, team) {
         (ModeKind::Social, TEAM_SOCIAL) => 12,
+        (ModeKind::Arena | ModeKind::Combat, TEAM_BLUE | TEAM_ORANGE) if eight => 8,
         (ModeKind::Arena, TEAM_BLUE | TEAM_ORANGE) => 4,
         (ModeKind::Combat, TEAM_BLUE | TEAM_ORANGE) => 5,
         (_, TEAM_SPECTATOR | TEAM_MODERATOR) => 6,
@@ -182,7 +184,8 @@ impl Lobby {
         if self.players.len() >= MAX_ENTRANTS {
             return None;
         }
-        let fits = |t: i16| self.count(t) < team_cap(self.kind, t);
+        let eight = crate::engine::session::max_per_team() > 5;
+        let fits = |t: i16| self.count(t) < team_cap(self.kind, t, eight);
         match self.kind {
             ModeKind::Social => {
                 if wanted == TEAM_MODERATOR && fits(TEAM_MODERATOR) {
@@ -829,4 +832,24 @@ fn close_lobby(s: &mut State, lid: Uuid) {
 
 pub fn env_msg(m: Em) -> pb::Envelope {
     pb::Envelope { cid: Uuid::new_v4().to_string(), message: Some(m) }
+}
+
+#[cfg(test)]
+mod team_cap_tests {
+    use super::*;
+
+    #[test]
+    fn eight_a_team_only_with_8v8() {
+        for t in [TEAM_BLUE, TEAM_ORANGE] {
+            assert_eq!(team_cap(ModeKind::Arena, t, false), 4);
+            assert_eq!(team_cap(ModeKind::Combat, t, false), 5);
+            assert_eq!(team_cap(ModeKind::Arena, t, true), 8);
+            assert_eq!(team_cap(ModeKind::Combat, t, true), 8);
+        }
+        // Social lobbies and spectators don't change with it.
+        for eight in [false, true] {
+            assert_eq!(team_cap(ModeKind::Social, TEAM_SOCIAL, eight), 12);
+            assert_eq!(team_cap(ModeKind::Arena, TEAM_SPECTATOR, eight), 6);
+        }
+    }
 }
