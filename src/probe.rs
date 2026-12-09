@@ -3,6 +3,7 @@
 //! compatible service (this server, EchoRelay, nakama) and reports the game
 //! server it was sent to. Many clients can run at once for load testing.
 
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -493,6 +494,18 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
     let mut buf = vec![0u8; 2048];
     let mut seq: u32 = 0;
     let mut last_from: std::collections::HashMap<u16, u64> = std::collections::HashMap::new();
+    // ERS_PROBE_DUMP=<dir>: client 0 writes everything the server sends it
+    // to <dir>/msgs.csv, in the columns --decode-netrec uses, so
+    // tools/timeline.py reads our server's traffic as it reads native's.
+    let mut dump = match std::env::var_os("ERS_PROBE_DUMP") {
+        Some(dir) if id == 0 => {
+            std::fs::create_dir_all(&dir)?;
+            let mut f = std::io::BufWriter::new(std::fs::File::create(std::path::Path::new(&dir).join("msgs.csv"))?);
+            writeln!(f, "dir,t,channel,type,name,mailbox_key,len,hex,peer")?;
+            Some(f)
+        }
+        _ => None,
+    };
     while start.elapsed() < hold.max(Duration::from_secs(5)) {
         tokio::select! {
             got = sock.recv_from(&mut buf) => {
@@ -505,6 +518,13 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
                 r.bytes += n as u64;
                 let Some(rx) = t.receive(&buf[..n]) else { continue };
                 let now = stamp_us();
+                if let Some(f) = dump.as_mut() {
+                    let at = start.elapsed().as_secs_f64();
+                    for (ch, m) in rx.reliable.iter().map(|m| ("rel", m)).chain(rx.mailbox.iter().map(|m| ("mb", m))) {
+                        let name = crate::wire::names::message_name(m.type_).unwrap_or("");
+                        writeln!(f, "s2c,{at:.4},{ch},{:016x},{name},{},{},{},0", m.type_, m.mailbox, m.data.len(), hex_encode(&m.data))?;
+                    }
+                }
                 for m in &rx.reliable {
                     r.reliable += 1;
                     if m.type_ == JOIN_ACCEPTED && !r.accepted {
@@ -515,6 +535,10 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
                         t.queue_reliable(ENTRANT_STATE, &entrant);
                         t.queue_reliable(ENTRANT_STATE, &entrant);
                         t.queue_reliable(EQUIPMENT, &[1; 56]);
+                    }
+                    if m.type_ == JOIN_COMPLETE && !r.complete {
+                        // As the game does once loaded: the replicated vars start.
+                        t.queue_reliable(crate::engine::msg::REPLICATED_READY, &[0; 16]);
                     }
                     r.complete |= m.type_ == JOIN_COMPLETE;
                 }

@@ -3,6 +3,26 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.5.1 (2026-12-09)
+
+### Fixes
+- Overtime (public and private) matches native: the round counter stays
+  put, the launch gates no longer open at time up, the draw call and the
+  "round over" state reach clients (time up's first frame was lost), and
+  the walk back to the launchers sends its two states a frame apart.
+- No more "hit the post" lines ("No dice...", "Ohhh..."): native servers
+  never play them.
+- Fewer announcer lines: clear calls at most one per 8 s, pass calls only
+  for passes over 20 m, joust calls only when the disc launches from the
+  middle.
+- The disc stays where it was when a match ends; a disc held on a team's
+  spawn no longer jumps to the middle.
+- Training dummies (lobby and war room): ARC MINEs go off on them and stun
+  them, and a STUN FIELD stuns every dummy in it, not only the first.
+
+### Tools
+- `ERS_PROBE_DUMP=<dir>` makes the probe client record what it receives.
+
 ## 0.5.0 (2026-12-09)
 
 ### Fixes

@@ -680,6 +680,7 @@ struct Arena {
     rampage_until: u64,
     /// No pass call before this tick.
     pass_quiet_until: u64,
+    clear_quiet_until: u64,
     /// No punch call before this tick (`PUNCH_COOLDOWN_S`).
     punch_until: u64,
     /// Team requests from the terminal: [blue, orange].
@@ -760,6 +761,7 @@ impl Arena {
             stun_frames: VecDeque::new(),
             rampage_until: 0,
             pass_quiet_until: 0,
+            clear_quiet_until: 0,
             punch_until: 0,
             ready: [false; 2],
             restart_req: [false; 2],
@@ -895,6 +897,12 @@ impl Arena {
         if self.frozen.is_some() {
             self.pin_disc();
         } else {
+            // A disc the server holds stays where it is: the match end sets
+            // the spawn flag to the middle (for a restart), and the held
+            // disc followed it there from a team's spawn.
+            if self.server_disc && self.parked.is_none() {
+                self.parked = Some(self.server_disc_pos());
+            }
             self.disc_loose = true;
         }
     }
@@ -1188,10 +1196,11 @@ impl Arena {
         if self.private { self.rules.respawn_secs().max(1.0) } else { launch_secs() }
     }
 
-    /// The round counter var (the HUD shows it + 1): the rounds played, or in
-    /// public overtime the overtime round (it stayed 0, so OT 2 read OT 1).
+    /// The round counter var (the HUD shows it + 1): the rounds played.
+    /// Overtime leaves it alone, public and private (native 2026-12-08/09:
+    /// 0 through OT 2); the overtime round is its own var, `VAR_OT_ROUND`.
     fn round_counter(&self) -> u32 {
-        if self.overtime && !self.private { self.ot_rounds.saturating_sub(1) } else { self.rounds_played }
+        self.rounds_played
     }
 
     /// Frame a goal scheduled at `g` hands over to the team-room walk.
@@ -1202,9 +1211,12 @@ impl Arena {
     /// Time up, tied, with overtime on: sudden death, as native sequenced
     /// it in a public match (captures/netrec-pub-ot-20261119, t = time up):
     ///   0      round_over_enter, not playing, disc spawn centre, two match events
-    ///   +1 fr  pre_sudden_death_enter/_update, sudden_death_active 1, hold,
-    ///          "draw" (MP_ANNOUNCER_0100?_DRAW), clock to 2:00 (stopped)
-    ///   +2 fr  sudden_death_new_round_enter/_update, 5 s
+    ///   +1 fr  pre_sudden_death_enter, sudden_death_active 1, hold
+    ///   +2 fr  pre_sudden_death_update, "draw" (MP_ANNOUNCER_0100?_DRAW),
+    ///          clock to 2:00 (stopped)
+    ///   +3 fr  sudden_death_new_round_enter, +4 fr its update, 5 s
+    ///          (native public 2026-12-09 and private 2026-12-08 alike; the
+    ///          launch gates stay open until the walk)
     ///   +5 s   round restart + round start, gates shut, transition_to_launch
     ///          (team-room cue, again 3 s later), 4.5 s count, hold off at 4 s
     ///   +9.5 s pre_launch, "overtime round N" (MP_ANNOUNCER_OT_ROUND_N)
@@ -1240,7 +1252,6 @@ impl Arena {
         self.at(f, Act::Flag(VAR_NOT_PLAYING, 1));
         // The disc spawns at centre; the walk below takes it there.
         self.at(f, Act::Flag(VAR_DISC_SPAWN, 2));
-        self.at(f, Act::Flag(VAR_LAUNCH_GATES, 0));
         let n = if again {
             self.at(f, ev(EV_SD_CALLED));
             f
@@ -1252,11 +1263,11 @@ impl Arena {
             self.at(f + 1, Act::Flag(VAR_SUDDEN_DEATH, 1));
             self.at(f + 1, Act::Flag(VAR_HOLD, 1));
             self.at(f + 1, ev(EV_SD_ENTER));
-            self.at(f + 1, Act::State(ST_PRE_SUDDEN_DEATH[1]));
+            self.at(f + 2, Act::State(ST_PRE_SUDDEN_DEATH[1]));
             let draw = ["A", "B", "C", "D", "E", "F"][rand::random::<usize>() % 6];
-            self.at(f + 1, say(crate::sns::symbol(&format!("MP_ANNOUNCER_0100{draw}_DRAW"))));
-            self.at(f + 1, ev(EV_SD_CALLED));
-            f + 1
+            self.at(f + 2, say(crate::sns::symbol(&format!("MP_ANNOUNCER_0100{draw}_DRAW"))));
+            self.at(f + 2, ev(EV_SD_CALLED));
+            f + 2
         };
         self.at(n + 1, Act::State(ST_SD_NEW_ROUND[0]));
         self.at(n + 1, Act::Var(VAR_OT_ROUND, Val::Lo32(self.ot_rounds)));
@@ -1272,8 +1283,9 @@ impl Arena {
         self.at(c + 1, Act::Flag(VAR_LAUNCH_GATES, 0));
         self.at(c + 2, Act::State(ST_GOAL[6])); // transition_to_launch_enter
         self.at(c + 2, Act::Event(EV_REALLY_RESTART, u64::MAX, FILTER_ALL));
-        self.at(c + 2, Act::State(ST_GOAL[7])); // transition_to_launch_update
-        self.at(c + 2, Act::Countdown(HOLD_SECS));
+        // A frame later, or clients only ever see the update (native too).
+        self.at(c + 3, Act::State(ST_GOAL[7])); // transition_to_launch_update
+        self.at(c + 3, Act::Countdown(HOLD_SECS));
         self.at(c + 2 + 3 * frame_hz(), Act::Event(EV_REALLY_RESTART, u64::MAX, FILTER_ALL));
         let e = c + 2 + (HOLD_SECS * frame_hz() as f32) as u64;
         self.at(e - frame_hz() / 2, Act::Flag(VAR_HOLD, 0));
@@ -3580,7 +3592,10 @@ impl Session {
             if let Some(p) = self.peers.values_mut().find(|p| p.slot == Some(usize::from(slot))) {
                 p.extra.clears += 1;
                 let blue = p.team == TEAM_BLUE;
-                self.arena.minor_call(0.0, an::clear(blue));
+                let a = &mut self.arena;
+                if a.tick >= a.clear_quiet_until && a.minor_call(0.0, an::clear(blue)) {
+                    a.clear_quiet_until = a.tick + (an::CLEAR_COOLDOWN_S * frame_hz() as f32) as u64;
+                }
             }
         }
         let pickups = std::mem::take(&mut self.arena.tracker.pickups);
@@ -3601,14 +3616,10 @@ impl Session {
                 }
             }
         }
-        if !std::mem::take(&mut self.arena.tracker.posts).is_empty() && self.arena.phase == Phase::Playing {
-            // Native's post call comes 0.75 s after the hit.
-            let a = &mut self.arena;
-            a.shot_due = None;
-            a.last_call = a.tick;
-            let at = a.tick + (an::CALL_DELAY_S * frame_hz() as f32).round() as u64;
-            a.at(at, Act::Event(an::pick_cue(&[&an::HIT_POST]), MOD_ANNOUNCER, FILTER_ALL_ALT));
-        }
+        // Off the goal frame: native never calls HIT_POST (no native
+        // server in 16 client logs ever played one; ours did 60+ times).
+        // The shot-on-goal miss call still answers it.
+        self.arena.tracker.posts.clear();
     }
 
     /// `SR15StunPlayerMsg` from the stunner's client: one stun. The body
@@ -4644,7 +4655,10 @@ impl Session {
                 }
                 Act::Live => {
                     self.arena.disc_live = true;
-                    self.arena.joust_open = true;
+                    // Only a launch with the disc in the middle is a joust
+                    // (the host, 2026-12-09); after a goal it waits on a
+                    // team's spawn.
+                    self.arena.joust_open = self.arena.flag(VAR_DISC_SPAWN).unwrap_or(2) == 2;
                     self.arena.last_disc = None;
                     self.arena.tracker.reset();
                     // Native republishes "no owner" at main_loop_enter.
@@ -4764,6 +4778,11 @@ impl Session {
         if running && !frozen {
             self.arena.clock = (self.arena.clock - dt).max(0.0);
             if self.arena.clock <= 0.0 {
+                // This frame's schedule already ran: what time up starts
+                // begins next frame, or its first frame's acts land on the
+                // second's and the first state (round_over_enter) is never
+                // replicated.
+                let f = f + 1;
                 let a = &mut self.arena;
                 if !a.private && a.blue == a.red && super::msg::arena_public().sudden_death {
                     let again = a.overtime;
@@ -6573,20 +6592,30 @@ mod server_mute_tests {
         assert_eq!(s.peers[&other].stats.get(Stat::Goals), 0);
     }
 
-    /// Public overtime: the HUD's round counter follows the overtime round
-    /// (OT 1 reads 0, OT 2 reads 1), and goes back once it is over.
+    /// Public overtime, as native ran it (netrec-20261209_042429_16536): the
+    /// round counter stays 0 through OT 2 while the overtime round var counts
+    /// 1, 2; the launch gates stay open at time up; and the first time the
+    /// draw call comes a frame after pre_sudden_death_enter.
     #[test]
-    fn public_overtime_rounds_count_up() {
+    fn public_overtime_matches_native() {
         let mut a = Arena::new(1, false);
         a.blue = 2;
         a.red = 2;
-        assert_eq!(a.round_counter(), 0);
         a.start_sudden_death(1000);
         assert_eq!(a.round_counter(), 0, "OT 1");
+        assert_eq!(a.ot_rounds, 1);
+        let at = |a: &Arena, f: u64| a.schedule.iter().filter(|(t, _)| *t == f).map(|(_, x)| format!("{x:?}")).collect::<Vec<_>>();
+        assert!(!at(&a, 1000).iter().any(|x| x.contains(&format!("{VAR_LAUNCH_GATES}"))), "gates shut at time up");
+        assert!(at(&a, 1001).iter().any(|x| x.contains(&format!("{}", ST_PRE_SUDDEN_DEATH[0]))));
+        assert!(at(&a, 1002).iter().any(|x| x.contains(&format!("{}", ST_PRE_SUDDEN_DEATH[1]))));
+        assert!(at(&a, 1002).iter().any(|x| x.contains(&format!("{EV_SD_CALLED}"))));
+        assert!(at(&a, 1003).iter().any(|x| x.contains(&format!("{}", ST_SD_NEW_ROUND[0]))));
+        // The walk's transition_to_launch enter and update a frame apart.
+        let walk = |st: u64| a.schedule.iter().find(|(_, x)| matches!(x, Act::State(s) if *s == st)).map(|(t, _)| *t).expect("walk state");
+        assert_eq!(walk(ST_GOAL[7]), walk(ST_GOAL[6]) + 1);
         a.start_sudden_death(5000);
-        assert_eq!(a.round_counter(), 1, "OT 2");
-        a.start_sudden_death(9000);
-        assert_eq!(a.round_counter(), 2, "OT 3");
+        assert_eq!(a.round_counter(), 0, "OT 2");
+        assert_eq!(a.ot_rounds, 2);
         a.end_round(12000, false);
         assert_eq!(a.round_counter(), 0);
     }
@@ -7490,7 +7519,7 @@ mod arena_end_tests {
         assert!(a.overtime);
         assert_eq!(a.clock, 120.0);
         assert_eq!(&states(&a)[..5], &[ST_MATCH_END[0], ST_PRE_SUDDEN_DEATH[0], ST_PRE_SUDDEN_DEATH[1], ST_SD_NEW_ROUND[0], ST_SD_NEW_ROUND[1]]);
-        assert_eq!(ot_round(&a), Some((1002, 1)));
+        assert_eq!(ot_round(&a), Some((1003, 1)));
         assert!(a.schedule.iter().any(|(_, x)| matches!(x, Act::Event(s, _, _) if *s == EV_ROUND_RESTART)));
         assert!(a.schedule.iter().any(|(_, x)| matches!(x, Act::State(s) if *s == ST_PRE_LAUNCH_ENTER)));
         a.clock = 0.0;
@@ -7523,6 +7552,21 @@ mod arena_end_tests {
         b.end_match(1000);
         assert!(!b.disc_loose && !b.disc_free());
         assert!(b.server_disc);
+    }
+
+    /// The match ends with the server holding the disc on orange's spawn
+    /// (after a blue goal): it stays there, not on the middle spawn the
+    /// match end's flag names.
+    #[test]
+    fn match_end_leaves_a_held_disc_where_it_is() {
+        let mut a = Arena::new(1, false);
+        a.server_disc = true;
+        a.set_flag(VAR_DISC_SPAWN, 0);
+        let before = a.server_disc_pos();
+        a.end_match(1000);
+        a.set_flag(VAR_DISC_SPAWN, 2);
+        assert_eq!(a.server_disc_pos(), before);
+        assert_ne!(before, disc_spawn_pos(2));
     }
 
     /// Our own calls: stuns call a punch line 0.5 s later, four within 6 s a
@@ -7669,14 +7713,14 @@ mod arena_end_tests {
         let st = states(&a);
         assert_eq!(&st[..5], &[ST_MATCH_END[0], ST_PRE_SUDDEN_DEATH[0], ST_PRE_SUDDEN_DEATH[1], ST_SD_NEW_ROUND[0], ST_SD_NEW_ROUND[1]]);
         assert!(st.contains(&ST_GOAL[6]) && st.contains(&ST_PRE_LAUNCH_ENTER) && st.contains(&ST_PLAYING));
-        // The draw at once, "overtime round 1" at pre_launch.
+        // The draw two frames in (native 2026-12-09), "overtime round 1" at pre_launch.
         let s = said(&a);
-        assert!(s.iter().any(|&(t, x)| t == 1001 && draws.contains(&x)));
+        assert!(s.iter().any(|&(t, x)| t == 1002 && draws.contains(&x)));
         let pre = at(&a, &|x| matches!(x, Act::State(s) if *s == ST_PRE_LAUNCH_ENTER));
         assert!(s.contains(&(pre, crate::sns::symbol("MP_ANNOUNCER_OT_ROUND_1"))));
         // 5 s in sudden_death_new_round, then the walk; pre_launch 4.5 s on.
         let restart = at(&a, &|x| matches!(x, Act::Event(s, _, _) if *s == EV_ROUND_RESTART));
-        assert_eq!(restart, 1003 + 5 * hz);
+        assert_eq!(restart, 1004 + 5 * hz);
         assert_eq!(pre, restart + 2 + (HOLD_SECS * hz as f32) as u64);
         assert_eq!(at(&a, &|x| matches!(x, Act::State(s) if *s == ST_ROUND_START)), pre + hz);
         // Scoreless: again, "overtime round 2".

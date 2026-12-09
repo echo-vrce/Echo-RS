@@ -840,6 +840,18 @@ const STUN_FOLLOW_SLACK: f32 = 2.0;
 /// (victim id, reported position, distance, player, marker hit code)
 type Hit = ([u8; 8], [f32; 3], f32, Option<SocketAddr>, u32);
 
+/// Who a hit was on, to hit each once: a player's id, or a dummy's code
+/// (every dummy's id is `NO_PLAYER`: one stunned dummy kept a STUN FIELD
+/// off all the others).
+fn hit_key(h: &Hit) -> [u8; 8] {
+    if h.3.is_some() {
+        return h.0;
+    }
+    let mut k = [0xfe; 8];
+    k[..4].copy_from_slice(&h.4.to_le_bytes());
+    k
+}
+
 /// An OVERCHARGE running: its self-damage ticks.
 /// OVERCHARGE's small heal at work: its user, until when, when it last
 /// healed, and how much each player has had from it (capped).
@@ -3072,7 +3084,9 @@ impl Gear {
         }
         let enemy_near = |g: &Gear, m: &Mine, r: f32| -> Vec<Hit> {
             let Some(at) = m.at else { return Vec::new() };
-            g.victims(at, r, Some(m.thrower)).into_iter().filter(|h| h.3.is_some_and(|a| a != m.thrower && g.present(a) && !g.immune(&a, "stun_imm"))).collect()
+            // Training dummies set it off and are stunned too (the host,
+            // 2026-12-09: arc mines did nothing to them).
+            g.victims(at, r, Some(m.thrower)).into_iter().filter(|h| h.3.is_none_or(|a| a != m.thrower && g.present(a) && !g.immune(&a, "stun_imm"))).collect()
         };
         for i in 0..self.mines.len() {
             let m = &self.mines[i];
@@ -3101,11 +3115,13 @@ impl Gear {
             if hits.is_empty() {
                 ready.push((thrower, out(To::All, EXPLOSION_NOTHING_HIT, &[space.as_slice(), &EX_ARC, &mag].concat())));
             }
-            for (victim, pos, _, _, _) in hits {
-                self.credits.push(Credit::Stun { by: thrower });
+            for (victim, pos, _, who, _) in hits {
                 ready.push((thrower, out(To::All, EXPLOSION_PLAYER_DAMAGE, &player_damage(&space, EX_ARC, pos, victim, mag))));
-                ready.push((thrower, self.stun_out(&space, victim, true, arc_setting("stun_length", 2.0), thrower)));
-                self.later.push((now + ARC_AFTER_DELAY, thrower, out(To::All, EXPLOSION_NOTHING_HIT, &[DAMAGEABLE.as_slice(), &EX_ARC_AFTER, &victim].concat())));
+                ready.push((thrower, self.stun_out(&space, victim, who.is_some(), arc_setting("stun_length", 2.0), thrower)));
+                if who.is_some() {
+                    self.credits.push(Credit::Stun { by: thrower });
+                    self.later.push((now + ARC_AFTER_DELAY, thrower, out(To::All, EXPLOSION_NOTHING_HIT, &[DAMAGEABLE.as_slice(), &EX_ARC_AFTER, &victim].concat())));
+                }
             }
             // The chain: the same team's armed mines nearby.
             let team = self.teams.get(&thrower).copied().filter(|t| *t < 2);
@@ -3492,12 +3508,13 @@ impl Gear {
                 }
                 // Never its own thrower: the field opens where the grenade was last
                 // seen, which on a short throw is still the thrower's hand.
-                let fresh: Vec<Hit> = hits.into_iter().filter(|h| h.3 != Some(f.thrower) && !f.hit.contains(&h.0) && !h.3.is_some_and(|a| self.immune(&a, "stun_imm"))).collect();
+                let fresh: Vec<Hit> = hits.into_iter().filter(|h| h.3 != Some(f.thrower) && !f.hit.contains(&hit_key(h)) && !h.3.is_some_and(|a| self.immune(&a, "stun_imm"))).collect();
                 if fresh.is_empty() {
                     ready.push((f.thrower, out(To::All, EXPLOSION_NOTHING_HIT, &[space.as_slice(), &f.kind, &f.mag].concat())));
                 }
-                for (victim, pos, _, who, _) in fresh {
-                    f.hit.push(victim);
+                for h in fresh {
+                    f.hit.push(hit_key(&h));
+                    let (victim, pos, _, who, _) = h;
                     debug!(thrower = %f.thrower, victim = ?who, dist = format!("{:.1}", dist(pos, f.at)), age_ms = f.next.saturating_duration_since(f.start).as_millis() as u64, tracked = f.tracked, "stun field hit");
                     if who.is_some_and(|a| a != f.thrower) {
                         self.credits.push(Credit::Stun { by: f.thrower });
@@ -5371,6 +5388,55 @@ mod tests {
         assert!(g.mines.is_empty());
         let after = g.due(t0 + Duration::from_millis(2400));
         assert!(after.iter().any(|(_, o)| o.ty == EXPLOSION_NOTHING_HIT && o.body[..16] == unhex("8ec21d00d315993fc264de40199c7ba5")), "{after:?}");
+    }
+
+    /// A match's war room dummies: a STUN FIELD stuns each dummy in it (not
+    /// only the first), a DOT FIELD damages them, an ARC MINE goes off on
+    /// one and stuns it, and a DETONATOR's blast reaches them.
+    #[test]
+    fn war_room_dummies_take_every_field_mine_and_blast() {
+        let d = WAR_ROOM_DUMMIES[0];
+        let near = [d[0] + 0.6, d[1], d[2]];
+        let dummy_stuns = |v: &[(SocketAddr, Out)]| v.iter().filter(|(_, o)| o.ty == STUN_MSG).count();
+        for kind in [EX_STUN, EX_DOT] {
+            let (mut g, me, _them, t0) = two_in_the_area();
+            g.set_match(super::super::combat::LEVEL_GAUSS);
+            g.thrown_at.insert(me, near);
+            g.fields.push(Field { kind, mag: [0; 8], at: near, thrower: me, until: t0 + Duration::from_secs(6), next: t0, every: Duration::from_millis(250), radius: if kind == EX_DOT { 2.5 } else { stun_reach(Duration::MAX) }, start: t0, hit: Vec::new(), moved: t0, tracked: true });
+            let v = g.due(t0 + Duration::from_secs(3));
+            let hits = v.iter().filter(|(_, o)| o.ty == EXPLOSION_PLAYER_DAMAGE && o.body[32..40] == NO_PLAYER).count();
+            assert!(hits >= 1, "{kind:?}: {v:?}");
+            if kind == EX_STUN {
+                assert_eq!(dummy_stuns(&v), 1, "stunned once");
+            } else {
+                assert!(v.iter().any(|(_, o)| o.ty == TRACKED_DAMAGE), "dot damage marker");
+            }
+        }
+        // Two lobby dummies in one STUN FIELD: both stunned.
+        let (mut g, me, _them, t0) = two_in_the_area();
+        let (a, b) = (DUMMIES[1].0[0], DUMMIES[2].0[0]);
+        let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
+        if dist(a, mid) < 0.9 {
+            g.thrown_at.insert(me, mid);
+            g.fields.push(Field { kind: EX_STUN, mag: [0; 8], at: mid, thrower: me, until: t0 + Duration::from_secs(6), next: t0, every: Duration::from_millis(250), radius: stun_reach(Duration::MAX), start: t0, hit: Vec::new(), moved: t0, tracked: true });
+            assert_eq!(dummy_stuns(&g.due(t0 + Duration::from_secs(3))), 2);
+        }
+        // An ARC MINE by a war room dummy, nobody else near.
+        let (mut g, me, them, t0) = two_in_the_area();
+        g.set_match(super::super::combat::LEVEL_GAUSS);
+        g.teams.insert(me, 0);
+        g.teams.insert(them, 1);
+        let mag = "658d84f5712baa05";
+        g.on_message(me, SPAWN_MAGAZINE, &unhex(&format!("f134d5099974113f01000000211e8241da8ec03faea66dc1e9f091a8b1d0e8c8{mag}")), t0);
+        g.on_message(me, MAGAZINE_STATE, &unhex(&format!("3c7045ed2b0f6742{mag}a9509fd4dfc72de3")), t0);
+        g.thrown_at.insert(me, near);
+        let set_off = g.due(t0 + Duration::from_millis(10));
+        assert!(set_off.iter().any(|(_, o)| o.ty == MAGAZINE_STATE), "set off by the dummy: {set_off:?}");
+        let v = g.due(t0 + Duration::from_millis(1100));
+        assert_eq!(dummy_stuns(&v), 1, "{v:?}");
+        assert!(g.credits.is_empty(), "no stun credit for a dummy");
+        // A DETONATOR blast there reaches it.
+        assert!(g.victims(near, DET_RADIUS as f32, Some(me)).iter().any(|h| h.3.is_none() && h.4 == WAR_ROOM_CODE));
     }
 
     /// Shooting an ARC MINE: health down from 9999 to everyone (native), and

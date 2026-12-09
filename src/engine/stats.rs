@@ -829,8 +829,11 @@ mod tests {
         let ts = hold(&mut t, ts, 2, 0, p, 10);
         assert!(t.long_passes.is_empty(), "a 1 m pass is no call");
         let (ts, p) = fly(&mut t, ts, 2, 0, p, [1_500, 0, 0], 10);
-        hold(&mut t, ts, 3, 0, p, 10);
-        assert_eq!(t.long_passes, vec![3]);
+        let ts = hold(&mut t, ts, 3, 0, p, 10);
+        assert!(t.long_passes.is_empty(), "a 15 m pass is no call");
+        let (ts, p) = fly(&mut t, ts, 3, 0, p, [2_500, 0, 0], 10);
+        hold(&mut t, ts, 4, 0, p, 10);
+        assert_eq!(t.long_passes, vec![4]);
     }
 
     /// The shooter's client shows the disc turning off the goalie's hand

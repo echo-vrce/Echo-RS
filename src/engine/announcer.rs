@@ -274,8 +274,12 @@ pub const PASS: [Cue; 8] = [
     Name("MPL_ARENA_PASS_G1"),
     Name("MPL_ARENA_PASS_H1"),
 ];
-pub const PASS_CALL_MIN_M: f32 = 10.0;
+/// Only passes over 20 m (the host, 2026-12-09: 10 m called too many).
+pub const PASS_CALL_MIN_M: f32 = 20.0;
 pub const PASS_COOLDOWN_S: f32 = 12.0;
+/// After a clear call, no other for this long (the host, 2026-12-09:
+/// slightly fewer clear calls).
+pub const CLEAR_COOLDOWN_S: f32 = 8.0;
 
 /// A shot on goal that neither scores, is saved nor comes off the goal.
 pub const SHOT_ON_GOAL: [Cue; 6] = [
