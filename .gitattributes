@@ -1,0 +1,4 @@
+# Raw icon pixels: never touch their line endings.
+*.rgba binary
+*.ico binary
+*.png binary
