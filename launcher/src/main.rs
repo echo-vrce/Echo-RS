@@ -109,6 +109,9 @@ struct Setup {
     /// Up to 8 players a team instead of 5 (`--allow-8v8`).
     #[serde(default)]
     allow_8v8: bool,
+    /// Start the launcher (and its servers, to the tray) when Windows starts.
+    #[serde(default)]
+    start_with_windows: bool,
     /// Light or dark window.
     #[serde(default = "dark")]
     theme: Theme,
@@ -142,6 +145,7 @@ impl Default for Setup {
             echocombat: true,
             balance: serde_json::Map::new(),
             auto_update: true,
+            start_with_windows: false,
             debug_log: false,
             event_drive: true,
             allow_8v8: false,
@@ -602,6 +606,36 @@ fn exe_dir() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// The Windows sign-in startup entry (`HKCU\...\Run`): this launcher with
+/// `--start --hidden`, or none.
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_NAME: &str = "Echo-RS";
+
+fn set_start_with_windows(on: bool) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("only on Windows".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new("reg");
+    if on {
+        cmd.args(["add", RUN_KEY, "/v", RUN_NAME, "/t", "REG_SZ", "/d", &format!("\"{}\" --start --hidden", exe.display()), "/f"]);
+    } else {
+        cmd.args(["delete", RUN_KEY, "/v", RUN_NAME, "/f"]);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    // Deleting an entry that is not there is fine.
+    if out.status.success() || !on {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
 fn server_exe_name() -> &'static str {
     if cfg!(windows) { "echo-rust-server.exe" } else { "echo-rust-server" }
 }
@@ -777,6 +811,19 @@ impl App {
                         if auto.changed() {
                             self.shared.auto_update.store(self.setup.auto_update, Ordering::Relaxed);
                             self.save();
+                        }
+                        if cfg!(windows) {
+                            ui.add_space(6.0);
+                            let boot = ui
+                                .checkbox(&mut self.setup.start_with_windows, RichText::new("Start with Windows").size(12.5).color(c_muted()))
+                                .on_hover_text("When you sign in to Windows, the launcher starts, starts the servers and goes to the tray.");
+                            if boot.changed() {
+                                if let Err(e) = set_start_with_windows(self.setup.start_with_windows) {
+                                    push(&self.log, format!("Start with Windows: {e}"));
+                                    self.setup.start_with_windows = !self.setup.start_with_windows;
+                                }
+                                self.save();
+                            }
                         }
                     });
                 });

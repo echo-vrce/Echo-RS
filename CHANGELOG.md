@@ -3,6 +3,12 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.5.2 (2026-12-09)
+
+### Launcher
+- "Start with Windows" (next to Auto-update): when you sign in to
+  Windows, the launcher starts, starts the servers and goes to the tray.
+
 ## 0.5.1 (2026-12-09)
 
 ### Fixes
