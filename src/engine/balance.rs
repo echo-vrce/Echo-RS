@@ -291,6 +291,11 @@ pub fn echocombat_base() -> bool {
     BASE.get().is_some_and(|b| b.echocombat)
 }
 
+/// MEDIGUN allowed (with EchoCombat).
+pub fn medigun_base() -> bool {
+    BASE.get().is_some_and(|b| b.echocombat && b.medigun)
+}
+
 /// One JSON document of a block, by file name.
 pub fn document(body: &[u8], name: &str) -> Option<Value> {
     let id = doc_id(name);

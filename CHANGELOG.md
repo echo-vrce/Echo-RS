@@ -3,6 +3,17 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.5.6 (2026-12-10)
+
+### Fixes
+- Current nEVR clients get the EchoCombat tac mods and drone again. They
+  no longer take VeilNet's answer as proof that a server runs EchoCombat:
+  they read the server's lobby settings (`"nevr_server": {"features":
+  ["echocombat", ...]}`, nevr-runtime #2333), and without it they stop
+  their hellos and hide the tac mods. The server now gives every player it
+  accepts that document (`echocombat`, plus `echocombat_medigun` when
+  MEDIGUN is on). Stock games ignore the key.
+
 ## 0.5.5 (2026-12-10)
 
 ### Fixes

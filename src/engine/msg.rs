@@ -20,6 +20,33 @@ pub const JOIN_REQUEST: u64 = h("SNSLobbyJoinRequestv4");
 pub const JOIN_REJECTED: u64 = h("SNSLobbyJoinRejectedInternal");
 pub const JOIN_SETUP: u64 = h("SNSLobbyJoinSetup");
 pub const JOIN_ACCEPTED: u64 = h("SNSLobbyJoinAcceptedv2");
+/// The lobby settings document a game server gives each peer it accepts
+/// (`CNSLobby::AcceptPlayersSuccessCBHost` -> `NSLobbySendClientLobbySettings`):
+/// eight zero bytes, then the JSON with no terminator (nevr-runtime
+/// server/lobby_settings_relay.h).
+pub const LOBBY_SETTINGS: u64 = h("SNSLobbySettingsResponse");
+
+/// The lobby settings this server gives every player it accepts. nEVR clients
+/// (since nevr-runtime 5efa40b7, #2333) read what the server runs from its
+/// `"nevr_server": {"features": [...]}` key, not from VeilNet's answer: with
+/// no `echocombat` there they give up their hellos and hide the EchoCombat
+/// tac mods (UMBRAL VEIL, OVERCHARGE, POINT; MEDIGUN needs
+/// `echocombat_medigun`). A stock game reads only parties_unlocked and
+/// allowed_levels and ignores the key. nEVR's own server sends this document
+/// alone when the game service gives none, as here.
+pub fn lobby_settings(echocombat: bool, medigun: bool) -> Vec<u8> {
+    let mut features = Vec::new();
+    if echocombat {
+        features.push("echocombat");
+        if medigun {
+            features.push("echocombat_medigun");
+        }
+    }
+    let doc = serde_json::json!({ "nevr_server": { "features": features } });
+    let mut b = vec![0u8; 8];
+    b.extend_from_slice(doc.to_string().as_bytes());
+    b
+}
 pub const JOIN_COMPLETE: u64 = h("SNSLobbyJoinComplete");
 pub const OWNER_STATE: u64 = h("SNSLobbyOwnerState");
 pub const HOST_STATE: u64 = h("SNSLobbyHostState");
@@ -851,5 +878,21 @@ mod season_ids_tests {
         assert!(sent.iter().any(|e| e.0 == 0xe15c_414f_b203_021f), "a christmas-only actor");
         // Other levels are answered as before.
         assert_eq!(ids_reply(LEVEL_ARENA, LEVEL_ARENA, 0), ids_response(LEVEL_ARENA, LEVEL_ARENA, 0));
+    }
+}
+
+#[cfg(test)]
+mod lobby_settings_tests {
+    use super::*;
+
+    #[test]
+    fn lobby_settings_state_echocombat_as_nevr_reads_it() {
+        // nevr-runtime src/abi/symbols.h: the broadcaster's SNSLobbySettingsResponse.
+        assert_eq!(LOBBY_SETTINGS, 0x4cd5_b97b_2b97_d9a3);
+        let b = lobby_settings(true, true);
+        assert_eq!(b[..8], [0; 8]);
+        assert_eq!(&b[8..], br#"{"nevr_server":{"features":["echocombat","echocombat_medigun"]}}"#);
+        assert_eq!(&lobby_settings(true, false)[8..], br#"{"nevr_server":{"features":["echocombat"]}}"#);
+        assert_eq!(&lobby_settings(false, true)[8..], br#"{"nevr_server":{"features":[]}}"#);
     }
 }

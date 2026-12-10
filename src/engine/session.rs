@@ -2906,6 +2906,10 @@ impl Session {
         entries.push((OWNER_STATE, &owner));
         entries.push((HOST_STATE, &[0x00, 0x7b, 0x7d, 0x00]));
         entries.push((JOIN_ACCEPTED, &accepted));
+        // What this server runs, as a game server's accept gives it (nEVR
+        // clients show the EchoCombat tac mods from it).
+        let settings = lobby_settings(super::balance::echocombat_base(), super::balance::medigun_base());
+        entries.push((LOBBY_SETTINGS, &settings));
         let batch = reliable_batch(&entries);
         let p = self.peers.get_mut(&addr).expect("present");
         p.t.queue_reliable(RELIABLE_BATCH, &batch);
