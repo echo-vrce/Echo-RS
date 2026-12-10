@@ -3,6 +3,19 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.5.4 (2026-12-10)
+
+### Fixes
+- Christmas season lobbies (the pc-xmas-8516c604 lobby map) work on
+  Echo-RS: the lobby's object list now also names the 38 networked
+  objects only the christmas lobby has, so its props and combat room no
+  longer break. Players with the normal lobby skip those names, so both
+  kinds can share one lobby; the server does not need to tell them apart.
+
+### Tools
+- `tools/level_net_ids.py` builds a level's networked-object list from the
+  game's level files (matches native's recordings).
+
 ## 0.5.3 (2026-12-10)
 
 ### Fixes

@@ -427,6 +427,13 @@ pub struct Captured {
     pub balance_stock: Vec<(u64, Vec<u8>)>,
     pub baselines: Vec<(u64, Vec<Vec<u8>>)>,
     pub private_ids: Vec<u8>,
+    /// The social lobby's IdsResponse as sent: stock's 18 entries, then the 38
+    /// net actors only the christmas lobby has (pc-xmas-8516c604
+    /// mpl_lobby_b2, which keeps the stock level hash) on free handles
+    /// 0xd5..=0xfa. Clients look entries up by actor and skip ones they
+    /// lack, so one list serves both. Built by tools/level_net_ids.py from
+    /// the level's entity (347869ce) and net (c29715d6) tables.
+    pub social_ids_sent: Vec<u8>,
     pub private_baseline: Vec<Vec<u8>>,
     pub new_unlocks: Vec<u8>,
     pub refresh_profile: Vec<u8>,
@@ -483,6 +490,7 @@ pub fn captured() -> &'static Captured {
             ),
         ],
         private_ids: hex(include_str!("data/ids_response_arena_private.hex")),
+        social_ids_sent: hex(include_str!("data/ids_response_045c_xmas.hex")),
         private_baseline: vec![
             hex(include_str!("data/replicated_delta_arena_private_s0.hex")),
             hex(include_str!("data/replicated_delta_arena_private_s1.hex")),
@@ -549,6 +557,15 @@ pub fn ids_response(level: u64, session_level: u64, mode: u64) -> Option<&'stati
         return Some(captured().private_ids.as_slice());
     }
     captured().ids.iter().find(|(l, _)| *l == level).map(|(_, b)| b.as_slice())
+}
+
+/// The IdsResponse to send a client asking for `level`: [`ids_response`],
+/// except the social lobby's, which also names the christmas lobby's actors.
+pub fn ids_reply(level: u64, session_level: u64, mode: u64) -> Option<&'static [u8]> {
+    if level == LEVEL_SOCIAL {
+        return Some(captured().social_ids_sent.as_slice());
+    }
+    ids_response(level, session_level, mode)
 }
 
 /// A captured IdsResponse or replicated-vars `body` relabelled for `level`:
@@ -786,5 +803,44 @@ mod lobby_hold_tests {
         let fixed = with_var(base, VAR_HOLD, LOBBY_HOLD_VERSION | 1);
         assert_eq!(var_raw(&fixed, VAR_HOLD), Some(0x6aea_99ee_0000_0001));
         assert_eq!(fixed.len(), base.len());
+    }
+}
+
+#[cfg(test)]
+mod season_ids_tests {
+    use super::*;
+
+    fn entries(b: &[u8]) -> Vec<(u64, u16)> {
+        let n = (b.len() - 8) / 10;
+        (0..n)
+            .map(|i| {
+                let name = u64::from_le_bytes(b[8 + 8 * i..16 + 8 * i].try_into().expect("8"));
+                let h = u16::from_le_bytes([b[8 + 8 * n + 2 * i], b[9 + 8 * n + 2 * i]]);
+                (name, h)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_lobby_reply_keeps_stock_and_adds_the_christmas_actors() {
+        let stock = entries(ids_response(LEVEL_SOCIAL, LEVEL_SOCIAL, 0).expect("stock"));
+        let sent_body = ids_reply(LEVEL_SOCIAL, LEVEL_SOCIAL, 0).expect("sent");
+        assert_eq!(sent_body[..8], LEVEL_SOCIAL.to_le_bytes());
+        assert_eq!((sent_body.len() - 8) % 10, 0);
+        let sent = entries(sent_body);
+        assert_eq!(sent.len(), 56);
+        assert_eq!(sent[..18], stock[..]);
+        // Every handle the lobby session hands out, its sublevels' included, stays unique.
+        let mut all: Vec<u16> = sent.iter().map(|e| e.1).collect();
+        for l in [0x3f99_15d3_001d_c28e, 0x6daa_00a6_d33d_44b7, 0xcb99_77f7_fc2b_4526] {
+            all.extend(entries(ids_response(l, LEVEL_SOCIAL, 0).expect("sublevel")).iter().map(|e| e.1));
+        }
+        let n = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), n);
+        assert!(sent.iter().any(|e| e.0 == 0xe15c_414f_b203_021f), "a christmas-only actor");
+        // Other levels are answered as before.
+        assert_eq!(ids_reply(LEVEL_ARENA, LEVEL_ARENA, 0), ids_response(LEVEL_ARENA, LEVEL_ARENA, 0));
     }
 }

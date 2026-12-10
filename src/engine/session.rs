@@ -2316,7 +2316,7 @@ impl Session {
                 let data = self.info.data();
                 let asked = level;
                 let level = if level == self.info.level { data } else { level };
-                match ids_response(level, data, self.info.mode) {
+                match ids_reply(level, data, self.info.mode) {
                     // A level hosted on another's data: the response names the
                     // level the client asked for, or it is dropped and the client
                     // waits for ids forever.
