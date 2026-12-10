@@ -210,6 +210,8 @@ struct Flight {
     hit: bool,
     /// It has come off a wall since.
     bounced: bool,
+    /// It turned in flight (a wall, a player, anything): not a clean pass.
+    deflected: bool,
     /// Samples since the release. A turn only counts as a bounce once both
     /// velocity steps it compares are past the release: the first ones still
     /// span the hand's last positions, and a throw's flick turned them enough
@@ -451,7 +453,7 @@ impl DiscTracker {
                 self.timing = Some((owner, 0, 0.0));
             }
             // Just released: the flight starts at the last held position.
-            self.flight = Some(Flight { thrower: owner, start: release.unwrap_or(p), on_goal: false, hit, bounced: false, free: 0, clear_judged: false, posted: false });
+            self.flight = Some(Flight { thrower: owner, start: release.unwrap_or(p), on_goal: false, hit, bounced: false, deflected: false, free: 0, clear_judged: false, posted: false });
             self.shot_credited = false;
         }
         let turned = match (self.velocity(0), self.velocity(1)) {
@@ -464,6 +466,9 @@ impl DiscTracker {
         let off_a_surface = turned && self.at_a_surface();
         if let Some(f) = self.flight.as_mut() {
             f.free = f.free.saturating_add(1);
+            if turned && f.free > BOUNCE_AFTER {
+                f.deflected = true;
+            }
             if hit && !f.hit {
                 // Headbutted on in flight: native still measures from the
                 // release (its long headbutt goal: thrown, then hit 2.4 s
@@ -484,7 +489,7 @@ impl DiscTracker {
                 let n = self.hist.len();
                 let start = self.hist[n.saturating_sub(4)].p;
                 // Already straight for three steps: turns count from here.
-                self.flight = Some(Flight { thrower: owner, start, on_goal: false, hit, bounced: false, free: BOUNCE_AFTER, clear_judged: false, posted: false });
+                self.flight = Some(Flight { thrower: owner, start, on_goal: false, hit, bounced: false, deflected: false, free: BOUNCE_AFTER, clear_judged: false, posted: false });
                 self.shot_credited = false;
             }
             // A clear is judged where the throw crosses centre: still in
@@ -546,7 +551,9 @@ impl DiscTracker {
                     self.credits.push((from, Stat::Passes));
                     self.credits.push((to, Stat::Catches));
                     let d = (0..3).map(|i| (at[i] as f32 - f.start[i] as f32).powi(2)).sum::<f32>().sqrt();
-                    if !f.hit && d >= super::announcer::PASS_CALL_MIN_M * 1000.0 {
+                    // Only a clean, direct pass is called (the host,
+                    // 2026-12-10: passes off a wall were called too).
+                    if !f.hit && !f.bounced && !f.deflected && d >= super::announcer::PASS_CALL_MIN_M * 1000.0 {
                         self.long_passes.push(to);
                     }
                 }
@@ -832,8 +839,14 @@ mod tests {
         let ts = hold(&mut t, ts, 3, 0, p, 10);
         assert!(t.long_passes.is_empty(), "a 15 m pass is no call");
         let (ts, p) = fly(&mut t, ts, 3, 0, p, [2_500, 0, 0], 10);
-        hold(&mut t, ts, 4, 0, p, 10);
+        let ts = hold(&mut t, ts, 4, 0, p, 10);
         assert_eq!(t.long_passes, vec![4]);
+        // 21 m, but it turned on the way (off a wall): no call.
+        t.long_passes.clear();
+        let (ts, p) = fly(&mut t, ts, 4, 0, p, [2_500, 0, 0], 6);
+        let (ts, p) = fly(&mut t, ts, 4, 0, p, [0, 0, 2_500], 6);
+        hold(&mut t, ts, 5, 0, p, 10);
+        assert!(t.long_passes.is_empty(), "a pass that turned is no clean pass");
     }
 
     /// The shooter's client shows the disc turning off the goalie's hand

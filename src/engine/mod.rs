@@ -516,7 +516,10 @@ async fn end_if_done(idx: u32, socket: &UdpSocket, session: &mut Option<Session>
         info!(instance = idx, lobby = %s.info.lobby, players = s.peer_count(), frames = s.frames_run(), "match over; ending the session");
         s.close();
         send_udp(socket, s).await;
-        outbox.push(session_event(s.info.lobby, pb::lobby_session_event_message::Code::Ended));
+        // The backend heard Ended when the match ended (`set_closing`).
+        if !s.backend_told_ended() {
+            outbox.push(session_event(s.info.lobby, pb::lobby_session_event_message::Code::Ended));
+        }
         *session = None;
     }
 }

@@ -1593,6 +1593,9 @@ pub struct Session {
     /// ends at this time whoever is still here, so the server goes idle and
     /// nobody (a `-lobbyid` join, the matchmaker) lands in the finished game.
     close_at: Option<Instant>,
+    /// The latest a late joiner can push `close_at` to (each one used to add
+    /// `LATE_JOIN_GRACE` again: spectators kept a finished match open 30 s).
+    close_cap: Option<Instant>,
     /// A finished public match's "return to lobby" event, as sent: anyone who
     /// joins after it gets it too, so their game goes to the lobby.
     return_ev: Option<Vec<u8>>,
@@ -1952,6 +1955,7 @@ impl Session {
             last_activity: Instant::now(),
             ever_joined: false,
             close_at: None,
+            close_cap: None,
             return_ev: None,
             had_players: false,
             spectators_since: None,
@@ -2672,7 +2676,8 @@ impl Session {
         if let Some(t) = self.close_at
             && self.return_ev.is_some()
         {
-            self.close_at = Some(t.max(Instant::now() + LATE_JOIN_GRACE));
+            let wait = Instant::now() + LATE_JOIN_GRACE;
+            self.close_at = Some(t.max(self.close_cap.map_or(wait, |c| wait.min(c))));
             info!(%from, "match over: late joiner goes back to the lobby once loaded");
         } else if self.close_at.is_some() {
             let mut rej = [0u8; 20];
@@ -3763,7 +3768,7 @@ impl Session {
     fn public_match_over(&mut self) {
         if self.close_at.is_none() {
             info!(grace = ?PUBLIC_END_GRACE, "public match over, players sent to the lobby: the session ends");
-            self.close_at = Some(Instant::now() + PUBLIC_END_GRACE);
+            self.set_closing(Instant::now() + PUBLIC_END_GRACE);
         }
     }
 
@@ -3823,7 +3828,24 @@ impl Session {
             self.reliable_to(a, COMPONENT_EVENT, &ev);
         }
         self.return_ev = Some(ev.to_vec());
-        self.close_at = Some(now + PUBLIC_END_GRACE);
+        self.set_closing(now + PUBLIC_END_GRACE);
+    }
+
+    /// The session ends at `at`. The backend hears it has ended now: its
+    /// matchmaker then stops sending people into the finished match (a
+    /// spectator sent back to the lobby was put straight back in, 2026-12-10).
+    fn set_closing(&mut self, at: Instant) {
+        self.close_at = Some(at);
+        self.close_cap = Some(at + LATE_JOIN_GRACE);
+        self.fleet_out.push(env(Em::LobbySessionEvent(pb::LobbySessionEventMessage {
+            lobby_session_id: self.info.lobby.to_string(),
+            code: pb::lobby_session_event_message::Code::Ended as i32,
+        })));
+    }
+
+    /// Whether `set_closing` has told the backend the session ended.
+    pub fn backend_told_ended(&self) -> bool {
+        self.close_cap.is_some()
     }
 
     /// Whether a finished public match's session is due to end (see `close_at`).
@@ -6618,6 +6640,33 @@ mod server_mute_tests {
         assert_eq!(a.ot_rounds, 2);
         a.end_round(12000, false);
         assert_eq!(a.round_counter(), 0);
+    }
+
+    /// A finished public match tells the backend it ended at once (so the
+    /// matchmaker sends nobody more), and late joiners can't keep pushing
+    /// the end back: at most `LATE_JOIN_GRACE` past the first end.
+    #[test]
+    fn a_finished_match_ends_for_the_backend_at_once() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: 0, level: msg::LEVEL_SOCIAL };
+        let mut s = Session::new(info, 1);
+        s.public_match_over();
+        let ended = |s: &Session| s.fleet_out.iter().filter(|e| matches!(&e.message, Some(Em::LobbySessionEvent(ev)) if ev.code == pb::lobby_session_event_message::Code::Ended as i32)).count();
+        assert_eq!(ended(&s), 1);
+        assert!(s.backend_told_ended());
+        let cap = s.close_cap.expect("cap");
+        // As if the first end were now and its cap a second off.
+        s.close_at = Some(Instant::now());
+        s.close_cap = Some(Instant::now() + Duration::from_secs(1));
+        s.return_ev = Some(vec![7; 4]);
+        let addr: SocketAddr = "10.0.0.9:6794".parse().unwrap();
+        let mut p = joined_peer(Uuid::new_v4());
+        p.stage = Stage::Handshake;
+        s.peers.insert(addr, p);
+        let mut req = vec![0u8; 41];
+        req[37..41].copy_from_slice(&2u32.to_le_bytes());
+        s.on_join_request(addr, &req);
+        assert!(s.close_at.is_some_and(|t| t <= Instant::now() + Duration::from_secs(2)), "not past the cap");
+        assert!(cap > Instant::now() + LATE_JOIN_GRACE);
     }
 
     /// Someone the matchmaker sends after a public match ended is let in,

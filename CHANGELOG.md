@@ -3,6 +3,18 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.5.3 (2026-12-10)
+
+### Fixes
+- A finished public match tells the backend it has ended as soon as
+  everyone is sent back to the lobby (before, only "locked"): the
+  matchmaker no longer puts spectators straight back into it.
+- Players who join a finished match can no longer keep it open: the wait
+  for them ends at most 20 s after the match's own end (each one used to
+  add 20 s more).
+- Pass calls only for clean, direct passes: none for a pass that came
+  off a wall or turned on the way.
+
 ## 0.5.2 (2026-12-09)
 
 ### Launcher
