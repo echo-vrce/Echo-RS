@@ -3,6 +3,18 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.5.5 (2026-12-10)
+
+### Fixes
+- EchoCombat players whose router gives their game a different port from
+  VeilNet's packets get EchoCombat's gear again (extra tac mods, drone):
+  VeilNet's hello was taken for a stranger's, so the server sent them the
+  stock gear tables. VeilNet now counts as the player at the same IP when
+  only one player in the match has it.
+- The christmas lobby's snowstorm terminal: a press now starts the snow
+  for everyone (the server answers `nevt_server_start_storm` with
+  `nevt_all_start_storm`, as the level script does on a native server).
+
 ## 0.5.4 (2026-12-10)
 
 ### Fixes

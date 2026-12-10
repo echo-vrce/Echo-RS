@@ -203,6 +203,15 @@ pub const MOD_DISC_FX: u64 = 0xb9e1_3691_0995_a482;
 pub const FILTER_ALL: u16 = 5;
 pub const FILTER_ALL_ALT: u16 = 13;
 
+/// The christmas lobby's snowstorm terminal ("PUSH TO TOGGLE SNOW", 2018's
+/// xmas level script `fx_mpl_lobby_b_xmas` 7020a383 on actor
+/// bf472d028c32254f): a press sends `nevt_server_start_storm` to the server,
+/// whose copy of the script answers every peer with `nevt_all_start_storm`
+/// (echoquest-combat docs/xmas/TRACKER.md X-35: the relay chain seen on a
+/// native server). The clients' script then runs the storm.
+pub const EV_STORM_ASK: u64 = crate::wire::symbol::symbol("nevt_server_start_storm");
+pub const EV_STORM_ALL: u64 = crate::wire::symbol::symbol("nevt_all_start_storm");
+
 pub const EV_ENABLE_SCORING: u64 = 0x521f_717a_2cb8_0aa9;
 /// The social lobby's scoring module (the quarter court): native sends
 /// `EV_ENABLE_SCORING` on it 3 s after each goal, on net handle 0x2e in a

@@ -2088,6 +2088,23 @@ impl Session {
         self.peers.contains_key(&from)
     }
 
+    /// The player a VeilNet packet from `from` belongs to: the one at that
+    /// address, else the only player at that IP. A player's router can give
+    /// its game connection a different port from its VeilNet packets
+    /// (Vibinator 2026-12-10: game from :1024, VeilNet still :6794); taken for
+    /// a stranger, it was sent the stock gear tables (no extra tac mods, no
+    /// drone).
+    pub fn veil_peer(&self, from: SocketAddr) -> Option<SocketAddr> {
+        if self.peers.contains_key(&from) {
+            return Some(from);
+        }
+        let mut same_ip = self.peers.keys().filter(|a| a.ip() == from.ip());
+        match (same_ip.next(), same_ip.next()) {
+            (Some(a), None) => Some(*a),
+            _ => None,
+        }
+    }
+
     pub fn on_packet(&mut self, from: SocketAddr, data: &[u8]) {
         if !self.peers.contains_key(&from) {
             // Claim: whichever pending key set MACs this packet is this peer's.
@@ -2123,23 +2140,25 @@ impl Session {
 
     /// VeilNet showed this game has EchoCombat. Given the stock tables
     /// before that: EchoCombat's now.
-    pub fn mark_echocombat(&mut self, addr: SocketAddr) {
+    /// True the first time (the player was not known to have it).
+    pub fn mark_echocombat(&mut self, addr: SocketAddr) -> bool {
         if !self.ec_clients.insert(addr) {
-            return;
+            return false;
         }
         if self.balance_wait.remove(&addr).is_some() {
             debug!(%addr, "EchoCombat seen while its game waited: its gear tables");
             self.send_balance(addr);
-            return;
+            return true;
         }
         if !self.stock_balance.remove(&addr) {
-            return;
+            return true;
         }
         let data = self.info.data();
         if let Some((_, body)) = captured().balance.iter().find(|(l, _)| *l == data) {
             debug!(%addr, "EchoCombat seen: its gear tables");
             self.reliable_to(addr, BALANCE_UPDATE, body);
         }
+        true
     }
 
     /// The gear tables for this game: EchoCombat's if VeilNet showed it has
@@ -6023,6 +6042,14 @@ impl Session {
             if d.len() == 24 && filter == FILTER_ALL_ALT {
                 self.relay_reliable(from, COMPONENT_EVENT, d, false);
             }
+            if sym == EV_STORM_ASK {
+                // The christmas snowstorm terminal: the server's script
+                // tells every peer, the presser too.
+                let handle = u16::from_le_bytes([d[16], d[17]]);
+                info!(%from, handle, "christmas lobby: snowstorm terminal pressed");
+                let all = component_event(EV_STORM_ALL, module, handle, FILTER_ALL);
+                self.relay_reliable(from, COMPONENT_EVENT, &all, true);
+            }
             // A client's gear went active (native lobby 2026-12-08): the
             // server shows the gear on 0x47 and 0x46, that frame and the next,
             // as in matches. Ours sent it only in matches.
@@ -6560,7 +6587,7 @@ mod server_mute_tests {
         let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
         let sent = |s: &Session, who: SocketAddr| s.peers[&who].t.queued_reliable.iter().filter(|(ty, _)| *ty == BALANCE_UPDATE).count();
         s.balance_wait.insert(a[0], Instant::now() + BALANCE_WAIT);
-        s.mark_echocombat(a[0]);
+        assert!(s.mark_echocombat(a[0]));
         assert!(s.balance_wait.is_empty(), "answered");
         assert!(!s.stock_balance.contains(&a[0]), "not stock");
         assert!(sent(&s, a[0]) <= 1, "one table, not two");
@@ -6973,6 +7000,41 @@ mod server_mute_tests {
         s.on_client_event(a, &ev5);
         assert_eq!(events(&s, b), vec![ev13.clone()], "filter 13 relayed as is, filter 5 not");
         assert!(events(&s, a).is_empty(), "not back to the sender");
+    }
+
+    /// VeilNet from another port than the player's game (a router's remap):
+    /// still that player's, unless two players share the IP.
+    #[test]
+    fn veilnet_from_another_port_is_the_players() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: 0, level: msg::LEVEL_SOCIAL };
+        let mut s = Session::new(info, 1);
+        let game: SocketAddr = "81.20.181.109:1024".parse().unwrap();
+        let veil: SocketAddr = "81.20.181.109:6794".parse().unwrap();
+        s.peers.insert(game, joined_peer(Uuid::from_u128(1)));
+        assert_eq!(s.veil_peer(game), Some(game));
+        assert_eq!(s.veil_peer(veil), Some(game));
+        assert_eq!(s.veil_peer("10.9.9.9:6794".parse().unwrap()), None, "a stranger");
+        s.peers.insert("81.20.181.109:2000".parse().unwrap(), joined_peer(Uuid::from_u128(2)));
+        assert_eq!(s.veil_peer(veil), None, "two players behind one IP: can't tell");
+        assert_eq!(s.veil_peer(game), Some(game));
+    }
+
+    /// The christmas lobby's snowstorm terminal: the press (server-only)
+    /// comes back to everyone, the presser too, as the "all" event on the
+    /// same object.
+    #[test]
+    fn christmas_snowstorm_press_reaches_everyone() {
+        let info = SessionInfo { lobby: Uuid::nil(), mode: 0, level: msg::LEVEL_SOCIAL };
+        let mut s = Session::new(info, 1);
+        let (a, b): (SocketAddr, SocketAddr) = ("10.0.0.1:1".parse().unwrap(), "10.0.0.2:1".parse().unwrap());
+        s.peers.insert(a, joined_peer(Uuid::from_u128(1)));
+        s.peers.insert(b, joined_peer(Uuid::from_u128(2)));
+        let events = |s: &Session, at: SocketAddr| s.peers[&at].t.queued_reliable.iter().filter(|m| m.0 == COMPONENT_EVENT).map(|m| m.1.clone()).collect::<Vec<_>>();
+        let press = component_event(EV_STORM_ASK, 0x1234, 0xf8, FILTER_ALL);
+        s.on_client_event(a, &press);
+        let all = component_event(EV_STORM_ALL, 0x1234, 0xf8, FILTER_ALL).to_vec();
+        assert_eq!(events(&s, a), vec![all.clone()]);
+        assert_eq!(events(&s, b), vec![all]);
     }
 
     /// Native's lobby entrant data (netrec-lobby-native-20261118, slot-4

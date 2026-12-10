@@ -432,23 +432,27 @@ async fn handle_datagram(socket: &UdpSocket, session: &mut Option<Session>, veil
         // address that proved its session keys) changes rules, relays events
         // or is remembered as a client; anyone else's hello gets one answer
         // back, no more, so the port can't be used to multiply traffic.
-        if !session.as_ref().is_some_and(|s| s.has_peer(from)) {
+        let Some(peer) = session.as_ref().and_then(|s| s.veil_peer(from)) else {
             if kind == b'H'
                 && let Some(p) = veil.stranger_answer()
             {
                 let _ = send_to(socket, is_v6(socket), &p, from).await;
             }
             return;
-        }
+        };
         veil.sync_session(session.as_ref().map(|s| (s.info.lobby, s.info.mode, s.info.level)));
         let mut out = veilnet::Out::new();
+        // VeilNet's own address: its answers and relays go back there.
         let fresh = veil.handle(from, kind, id, Instant::now(), &mut out);
-        if fresh && kind == b'P'
-            && let Some(s) = session.as_mut()
-        {
-            s.point_token(from);
-        }
         if let Some(s) = session.as_mut() {
+            if peer != from && veil.is_client(from, Instant::now()) {
+                if s.mark_echocombat(peer) {
+                    info!(%from, game = %peer, "VeilNet on another port than the game: EchoCombat player");
+                }
+            }
+            if fresh && kind == b'P' {
+                s.point_token(peer);
+            }
             veil_sync(s, veil, &mut out);
         }
         send_veil(socket, out).await;
@@ -528,7 +532,7 @@ fn veil_sync(s: &mut Session, veil: &mut veilnet::VeilNet, out: &mut veilnet::Ou
     let now = Instant::now();
     for a in s.peer_addrs() {
         if veil.is_client(a, now) {
-            s.mark_echocombat(a);
+            let _ = s.mark_echocombat(a);
         }
     }
     let (pause_ok, total) = s.echocombat_state();
