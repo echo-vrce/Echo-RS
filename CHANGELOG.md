@@ -3,6 +3,34 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.5.7 (2026-12-11)
+
+### Fixes
+- Parties stay on the team the matchmaker gave them. A public match moved
+  a joiner whose team was ahead to the other team, but a party joins one
+  player at a time, so its second player always found its team ahead by
+  one and was moved: parties were split across the teams (73 times on one
+  server in a week). A joiner now keeps the matchmaker's team whenever it
+  has room; only a full team sends them to the other. Switching teams
+  during a match still can't make one team outnumber the other.
+- Arena: a disc that only its last holder could grab is freed. When the
+  server names a holder who has the disc out of hand while other players'
+  games show someone else (or nobody) holding it, their grabs were all
+  refused. After 1 s of that, the next player to grab gets it. A disc in
+  someone's hand is never taken this way.
+- Arena: a player whose grab requests are numbered ahead of what the
+  server expects (one never arrived) had every later grab dropped. After
+  three in a row the server takes up the player's numbering.
+
+- The disc throw speed check no longer flags throws at the game's cap. The
+  server measures a throw from the disc's positions and timestamps, and a
+  throw at 18.95 m/s read 18.96. It now flags only past 19.25.
+
+### Logging
+- A player refused or dropped 3 grabs in a row is logged (`grabs refused in
+  a row`) with who the server and the player think holds the disc, so a
+  stuck disc can be traced from the normal log.
+
 ## 0.5.6 (2026-12-10)
 
 ### Fixes

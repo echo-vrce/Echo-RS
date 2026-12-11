@@ -254,6 +254,16 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     probe_jitter_ms: u64,
 
+    /// Probe UDP, arena: play the disc (jousts, carries, passes, shots,
+    /// saves, steals) with the real touch and disc messages.
+    #[arg(long)]
+    probe_play: bool,
+
+    /// Probe: clients per party (each party fills a match of its own; 8 is a
+    /// 4v4). 0: all in one party, the first social channel.
+    #[arg(long, default_value_t = 0)]
+    probe_group: usize,
+
     /// Log filter (tracing EnvFilter syntax).
     #[arg(long, env = "ERS_LOG", default_value = "info")]
     log: String,
@@ -476,6 +486,8 @@ async fn main() -> Result<()> {
             auth: args.probe_auth.clone(),
             hold: Duration::from_secs(args.probe_hold_secs),
             udp: args.probe_udp,
+            play: args.probe_play,
+            group: args.probe_group,
             net: probe::NetSim {
                 loss_pct: args.probe_loss_pct.clamp(0.0, 100.0),
                 delay: Duration::from_millis(args.probe_delay_ms),

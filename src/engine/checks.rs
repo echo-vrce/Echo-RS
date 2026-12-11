@@ -101,6 +101,10 @@ pub const MAX_SPEED: f32 = 100.0;
 /// dunks aside: a headbutt isn't timed, a slam dunk is never thrown). Honest
 /// throws in our pubs topped out at 18.52.
 pub const MAX_THROW_SPEED: f32 = 18.95;
+/// The server measures a throw from the disc's positions (whole mm) and
+/// the client's timestamps, so an 18.95 throw can read a little over (one
+/// at the cap read 18.96, 2026-12-11). Flagged only past this much more.
+pub const THROW_SPEED_MARGIN: f32 = 0.3;
 const SPEED_WINDOW: Duration = Duration::from_millis(250);
 /// Windows in a row over `MAX_SPEED` before it counts.
 const SPEED_RUN: u32 = 4;

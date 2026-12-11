@@ -72,6 +72,12 @@ static MAX_PER_TEAM_V: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// Spawn points each team has in the level: players past them share these.
 const TEAM_SPAWNS: u16 = 5;
 
+/// Refused or dropped grabs in a row from one player before it is logged.
+const GRABS_REFUSED_LOG: u32 = 3;
+/// How long other players may be refused a disc whose holder has it out of
+/// hand, while they see a different holder, before the next asker gets it.
+const STUCK_DISC: Duration = Duration::from_secs(1);
+
 pub fn max_per_team() -> usize {
     MAX_PER_TEAM_V.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -184,6 +190,10 @@ struct Peer {
     entrant_id: Uuid,
     session_raw: [u8; 16],
     requested_team: Option<u8>,
+    /// Disc grabs in a row this player was refused or whose request was
+    /// dropped (out of order): logged at 3, to catch a disc only one
+    /// player can take.
+    grabs_refused: u32,
     entrant_header: Option<Vec<u8>>,
     entrant_latest: Option<Vec<u8>>,
     entrant_states: u32,
@@ -299,6 +309,7 @@ impl Peer {
             genidx: 0,
             team: TEAM_BLUE,
             team_slot: 0,
+            grabs_refused: 0,
             entrant_id: Uuid::nil(),
             session_raw: [0; 16],
             requested_team: None,
@@ -598,6 +609,10 @@ struct Arena {
     disc_at: Option<[i32; 3]>,
     /// When the disc's current holder was granted it.
     granted_at: Instant,
+    /// The first refusal of a grab because the asker's view of the holder
+    /// was not the server's, while the holder had the disc out of hand:
+    /// see `STUCK_DISC`.
+    stuck_since: Option<(u32, Instant)>,
     /// Where the disc stopped in the goal; the server holds it there until
     /// the relaunch park.
     frozen: Option<(i32, i32, i32)>,
@@ -773,6 +788,7 @@ impl Arena {
             goal_touch: [false; 2],
             disc_at: None,
             granted_at: Instant::now(),
+            stuck_since: None,
             joust_open: false,
         };
         if private {
@@ -2797,14 +2813,20 @@ impl Session {
             } else {
                 TEAM_SPECTATOR
             };
+            // The team the matchmaker gave (the join request's) is kept
+            // whenever it has room: it puts a party on one team and evens
+            // the match by parties, but they join one by one, so a party's
+            // second player always found its team ahead by one. Moving them
+            // then split parties. Only team switches keep teams even.
+            let has_room = |t: u8| self.peers.iter().filter(|(a, q)| **a != addr && q.stage == Stage::Joined && q.team == t).count() < max_per_team();
             match p.requested_team {
-                Some(t @ (TEAM_BLUE | TEAM_ORANGE)) if self.team_ok(addr, t) => t,
+                Some(t @ (TEAM_BLUE | TEAM_ORANGE)) if has_room(t) => t,
                 Some(t @ (TEAM_SPECTATOR | TEAM_MODERATOR)) => t,
                 asked => {
                     if pick == TEAM_SPECTATOR {
                         info!(%addr, blue = b, orange = o, "both teams full: the joiner watches");
                     } else if asked.is_some() {
-                        info!(%addr, ?asked, blue = b, orange = o, team = pick, "joiner's team full or bigger: put on the other");
+                        info!(%addr, ?asked, blue = b, orange = o, team = pick, "joiner's team full: put on the other");
                     }
                     pick
                 }
@@ -3106,7 +3128,21 @@ impl Session {
         let want = ((u32::from(last) + 1) % 0xffff) as u16;
         if seq != want {
             debug!(%from, seq, want, actor = format_args!("{actor_id:016x}"), "touch request out of order (dropped)");
-            return; // duplicate or out of order
+            // A request ahead of the expected one (the server missed one)
+            // would have every later grab from this player dropped: after
+            // three in a row, take its number as the new baseline.
+            let ahead = seq.wrapping_sub(want) < 0x8000;
+            let refused = self.peers.get_mut(&from).map(|p| {
+                p.grabs_refused += 1;
+                p.grabs_refused
+            });
+            if refused.is_some_and(|n| n >= GRABS_REFUSED_LOG) && self.arena_level {
+                info!(%from, slot = idx, seq, want, ahead, refused, "grab requests dropped as out of order");
+            }
+            if !(ahead && refused.is_some_and(|n| n >= GRABS_REFUSED_LOG)) {
+                return; // duplicate or out of order
+            }
+            info!(%from, slot = idx, seq, want, "grab requests out of step: resynced to this one");
         }
         self.touch_seq.insert((idx, actor_id), seq);
         let key = (actor_id, entry_id);
@@ -3132,6 +3168,26 @@ impl Session {
         // match again. The server takes it back for whoever asks next.
         let owner_gone = e.owner != u32::MAX && !self.handle_present(e.owner);
         let goalie = self.arena_level && !release && !locked && new_owner == sender && self.goalie_wins(from, e.owner);
+        // Safety net: the server names a holder who has the disc out of hand,
+        // and other players, who see someone else (or nobody) holding it,
+        // keep being refused. Their games never get the holder's disc, so
+        // only the holder could take it. Past `STUCK_DISC` of that, the
+        // next asker gets it.
+        let mismatch = self.arena_level
+            && !release
+            && !locked
+            && new_owner == sender
+            && e.owner != u32::MAX
+            && e.owner != sender
+            && !e.held
+            && believed != e.owner;
+        if self.arena.stuck_since.is_some_and(|(owner, _)| owner != e.owner) {
+            self.arena.stuck_since = None;
+        }
+        let stuck = mismatch && self.arena.stuck_since.is_some_and(|(_, s)| s.elapsed() >= STUCK_DISC);
+        if mismatch && self.arena.stuck_since.is_none() {
+            self.arena.stuck_since = Some((e.owner, Instant::now()));
+        }
         let grant = target_ok
             && !locked
             && if release {
@@ -3149,6 +3205,9 @@ impl Session {
                 true
             } else if goalie {
                 debug!(%from, owner = e.owner, "goalie ping advantage: the defender's grab wins");
+                true
+            } else if stuck {
+                info!(%from, slot = idx, owner = e.owner, believed, since_ms = self.arena.stuck_since.map(|(_, s)| s.elapsed().as_millis() as u64), "stuck disc: the server's holder is not who the others see; granted to the asker");
                 true
             } else if believed == u32::MAX {
                 e.owner == u32::MAX && (self.arena_level || (e.generation & 0xf) != 0xf)
@@ -3170,6 +3229,34 @@ impl Session {
         reply[0x0c..0x10].copy_from_slice(&entry_id.to_le_bytes());
         reply[0x10..0x18].copy_from_slice(actor);
         reply[0x1a..0x1c].copy_from_slice(&seq.to_le_bytes());
+        if let Some(p) = self.peers.get_mut(&from) {
+            if grant {
+                p.grabs_refused = 0;
+            } else if !release {
+                p.grabs_refused += 1;
+            }
+        }
+        if grant {
+            self.arena.stuck_since = None;
+        } else if self.arena_level && !release {
+            let refused = self.peers.get(&from).map_or(0, |p| p.grabs_refused);
+            if refused == GRABS_REFUSED_LOG || (refused > GRABS_REFUSED_LOG && refused % 10 == 0) {
+                info!(
+                    %from,
+                    slot = idx,
+                    refused,
+                    owner = e.owner,
+                    believed,
+                    held = e.held,
+                    locked,
+                    phase = ?self.arena.phase,
+                    server_disc = self.arena.server_disc,
+                    resets = self.arena.disc_resets,
+                    granted_ms_ago = self.arena.granted_at.elapsed().as_millis() as u64,
+                    "grabs refused in a row"
+                );
+            }
+        }
         if grant {
             let prev_owner = e.owner;
             let ent = self.touch.get_mut(&key).expect("inserted");
@@ -3506,7 +3593,7 @@ impl Session {
             let client_us = u32::from_le_bytes([d[8], d[9], d[10], d[11]]);
             self.arena.tracker.sample(now, Some(client_us), owner, owner_team, [x, y, depth], held, hit);
             for (slot, speed) in std::mem::take(&mut self.arena.tracker.throw_speeds) {
-                if speed > super::checks::MAX_THROW_SPEED
+                if speed > super::checks::MAX_THROW_SPEED + super::checks::THROW_SPEED_MARGIN
                     && let Some(addr) = self.slot_addr.get(usize::from(slot)).copied().flatten()
                 {
                     self.gear.flag_throw(addr, speed);
@@ -6479,12 +6566,12 @@ mod server_mute_tests {
         (s, addrs)
     }
 
-    /// Public matches: a joiner asking for the bigger team goes on the
-    /// smaller one, and nobody switches onto a team that would outnumber the
-    /// other. Private matches let both happen.
+    /// Public matches: a joiner keeps the matchmaker's team, even the
+    /// bigger one (a party joining one by one); nobody switches onto a team
+    /// that would outnumber the other. Private matches let both happen.
     #[test]
     fn public_matches_keep_teams_even() {
-        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_BLUE), (2, TEAM_ORANGE)]);
+        let (mut s, _) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_BLUE), (2, TEAM_ORANGE)]);
         assert!(s.public_match());
         let new: SocketAddr = "10.0.2.1:1".parse().unwrap();
         let mut p = joined_peer(Uuid::from_u128(9));
@@ -6492,7 +6579,8 @@ mod server_mute_tests {
         p.requested_team = Some(TEAM_BLUE);
         s.peers.insert(new, p);
         s.assign_team(new);
-        assert_eq!(s.peers[&new].team, TEAM_ORANGE, "2v1: on orange");
+        assert_eq!(s.peers[&new].team, TEAM_BLUE, "2v1: the matchmaker's team, with its party");
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_BLUE), (2, TEAM_ORANGE)]);
         // 2v1: orange's player can't switch to blue (3v0).
         let ask = |team: u16| [&2u32.to_le_bytes()[..], &team.to_le_bytes()].concat();
         s.on_assign_team(a[2], &ask(u16::from(TEAM_BLUE)));
@@ -6505,6 +6593,35 @@ mod server_mute_tests {
         s.arena.private = true;
         s.on_assign_team(a[2], &ask(u16::from(TEAM_BLUE)));
         assert_eq!(s.peers[&a[2]].team, TEAM_BLUE);
+    }
+
+    /// A party of three the matchmaker put on orange, joining one by one
+    /// into an empty public match, stays together; a joiner past a full
+    /// team still goes on the other.
+    #[test]
+    fn a_party_joining_one_by_one_stays_on_its_team() {
+        let (mut s, _) = arena_with(&[]);
+        assert!(s.public_match());
+        for i in 0..3u16 {
+            let addr: SocketAddr = format!("10.0.3.{i}:1").parse().unwrap();
+            let mut p = joined_peer(Uuid::from_u128(100 + u128::from(i)));
+            p.stage = Stage::AwaitingAccept;
+            p.slot = Some(usize::from(i));
+            p.requested_team = Some(TEAM_ORANGE);
+            s.peers.insert(addr, p);
+            s.assign_team(addr);
+            s.peers.get_mut(&addr).unwrap().stage = Stage::Joined;
+            assert_eq!(s.peers[&addr].team, TEAM_ORANGE, "party member {i}");
+        }
+        let full: Vec<(u8, u8)> = (0..max_per_team() as u8).map(|i| (i, TEAM_ORANGE)).collect();
+        let (mut s, _) = arena_with(&full);
+        let late: SocketAddr = "10.0.4.1:1".parse().unwrap();
+        let mut p = joined_peer(Uuid::from_u128(200));
+        p.stage = Stage::AwaitingAccept;
+        p.requested_team = Some(TEAM_ORANGE);
+        s.peers.insert(late, p);
+        s.assign_team(late);
+        assert_eq!(s.peers[&late].team, TEAM_BLUE, "orange full: on blue");
     }
 
     /// A loadout of `n` slots, as a client with that many writes it.
@@ -7493,6 +7610,62 @@ mod server_mute_tests {
         d[8..12].copy_from_slice(&stamp.to_le_bytes());
         msg::write_disc_transform(&mut d, 0, 0, depth);
         d.to_vec()
+    }
+
+    fn grab(s: &mut Session, from: SocketAddr, slot: u32, seq: u16, new_owner: u32, believed: u32, exclusive: bool) {
+        let mut r = [0u8; 0x30];
+        r[0..4].copy_from_slice(&msg::DISC_OBJECT_ID.to_le_bytes());
+        r[4..6].copy_from_slice(&seq.to_le_bytes());
+        r[8..12].copy_from_slice(&slot.to_le_bytes());
+        r[0x0c..0x10].copy_from_slice(&new_owner.to_le_bytes());
+        r[0x10..0x14].copy_from_slice(&believed.to_le_bytes());
+        r[0x28] = u8::from(exclusive);
+        s.on_touch(from, &r);
+    }
+
+    /// The server names slot 0 the holder of a thrown disc, but slot 1's
+    /// game still shows nobody holding it: refused at first, then, past
+    /// `STUCK_DISC`, granted. A disc in the holder's hand is never taken.
+    #[test]
+    fn a_disc_only_its_last_holder_can_grab_is_freed() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        s.arena.phase = Phase::Playing;
+        s.arena.server_disc = false;
+        grab(&mut s, a[0], 0, 1, 0, u32::MAX, true);
+        assert_eq!(s.arena.granted, 0, "slot 0 grabs it");
+        // In hand: slot 1, who sees nobody, is refused however long it waits.
+        grab(&mut s, a[1], 1, 1, 1, u32::MAX, true);
+        assert_eq!(s.arena.granted, 0);
+        assert!(s.arena.stuck_since.is_none(), "a disc in hand is not stuck");
+        // Slot 0 throws (its own request, not exclusive): out of hand.
+        grab(&mut s, a[0], 0, 2, 0, 0, false);
+        grab(&mut s, a[1], 1, 2, 1, u32::MAX, true);
+        assert_eq!(s.arena.granted, 0, "refused at first");
+        assert_eq!(s.peers[&a[1]].grabs_refused, 2);
+        let (owner, _) = s.arena.stuck_since.expect("the mismatch is timed");
+        s.arena.stuck_since = Some((owner, Instant::now() - STUCK_DISC - Duration::from_millis(10)));
+        grab(&mut s, a[1], 1, 3, 1, u32::MAX, true);
+        assert_eq!(s.arena.granted, 1, "freed for slot 1");
+        assert_eq!(s.peers[&a[1]].grabs_refused, 0);
+        assert!(s.arena.stuck_since.is_none());
+    }
+
+    /// Grab requests ahead of the expected number (one never arrived) are
+    /// dropped, but after three in a row the server takes up the player's
+    /// numbering; old duplicates are still dropped.
+    #[test]
+    fn grab_numbers_out_of_step_resync_after_three() {
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        s.arena.phase = Phase::Playing;
+        s.arena.server_disc = false;
+        for seq in [5, 6] {
+            grab(&mut s, a[0], 0, seq, 0, u32::MAX, true);
+            assert_eq!(s.arena.granted, u32::MAX, "seq {seq} dropped");
+        }
+        grab(&mut s, a[0], 0, 7, 0, u32::MAX, true);
+        assert_eq!(s.arena.granted, 0, "the third resyncs and is granted");
+        grab(&mut s, a[0], 0, 7, u32::MAX, 0, false);
+        assert_eq!(s.touch_seq[&(0, u64::from(msg::DISC_OBJECT_ID))], 7, "a duplicate is still dropped");
     }
 
     /// Slot 1 grabs the disc it last saw at `seen`, believing slot 0 holds it.

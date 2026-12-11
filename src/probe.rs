@@ -39,6 +39,10 @@ pub struct ProbeArgs {
     pub hold: Duration,
     /// Join the game server over UDP and play while holding.
     pub udp: bool,
+    /// Arena over UDP: play the disc (see [`ArenaBot`]).
+    pub play: bool,
+    /// Clients per party (each fills a match of its own); 0: one party.
+    pub group: usize,
     /// The simulated network the UDP clients play over.
     pub net: NetSim,
 }
@@ -129,7 +133,8 @@ pub async fn run(args: ProbeArgs) -> Result<()> {
             .iter()
             .map(|j| {
                 let (client, s, hold, xpid, net) = (j.client, j.success.clone(), args.hold, j.xpid, args.net);
-                tokio::spawn(async move { (client, udp_play(&s, xpid, client as u16, hold, net).await) })
+                let play = args.play && args.mode == "arena";
+                tokio::spawn(async move { (client, udp_play(&s, xpid, client as u16, hold, net, play).await) })
             })
             .collect();
         let mut all = UdpReport::default();
@@ -154,6 +159,12 @@ pub async fn run(args: ProbeArgs) -> Result<()> {
                     all.secs += r.secs;
                     all.packets += r.packets;
                     all.bytes += r.bytes;
+                    all.tx_packets += r.tx_packets;
+                    all.tx_bytes += r.tx_bytes;
+                    all.asked += r.asked;
+                    all.granted += r.granted;
+                    all.throws += r.throws;
+                    all.shots += r.shots;
                     all.lost_tx += r.lost_tx;
                     all.lost_rx += r.lost_rx;
                     all.ages.extend(r.ages);
@@ -292,6 +303,9 @@ async fn client(args: &ProbeArgs, i: usize, xpid: XpId) -> Result<Joined> {
         .ok()
         .and_then(|v| v["group"][0]["channeluuid"].as_str().and_then(|s| s.parse::<Uuid>().ok()))
         .unwrap_or_else(Uuid::new_v4);
+    // A party per `group` clients: a lobby takes only its own party, so each
+    // fills a match of its own (8: a 4v4).
+    let party = if args.group > 0 { Uuid::from_u64_pair(0x7072_6f62_6570_7479, (xpid.account - i as u64) + (i / args.group) as u64) } else { channel };
 
     // Matchmaking.
     let (mode, level, team_flag, role) = match args.mode.as_str() {
@@ -302,7 +316,7 @@ async fn client(args: &ProbeArgs, i: usize, xpid: XpId) -> Result<Joined> {
     let mut matching = connect(&args.base, "matching").await?;
     let mut w = Writer::new();
     w.u64(VERSION_LOCK).u64(symbol(mode)).u64(symbol(level)).u64(symbol("DMO")).guid(session).u8(1).u32(team_flag).zeros(3);
-    w.guid(Uuid::nil()).guid(channel);
+    w.guid(Uuid::nil()).guid(party);
     w.json_nt(&serde_json::to_vec(&json!({"appid": APP_ID, "gametype": symbol(mode) as i64, "level": symbol(level) as i64}))?);
     w.xpid(xpid);
     if team_flag != 0 {
@@ -375,6 +389,14 @@ struct UdpReport {
     packets: u64,
     /// UDP payload bytes received (IP and UDP add 28 per packet).
     bytes: u64,
+    /// Sent: packets and UDP payload bytes.
+    tx_packets: u64,
+    tx_bytes: u64,
+    /// The arena bot's grabs asked and granted, throws and shots.
+    asked: u64,
+    granted: u64,
+    throws: u64,
+    shots: u64,
     reliable: u64,
     mailbox: u64,
     relayed: u64,
@@ -443,7 +465,21 @@ fn udp_summary(clients: usize, mut all: UdpReport) {
         pct(&all.gaps, 5),
         mean_off(13_889.0)
     );
-    if all.lost_tx + all.lost_rx > 0 {
+    let secs = all.secs.max(1e-3) / clients as f64;
+    println!(
+        "  totals over {:.0} s: server sent {:.1} MB in {} packets ({:.2} Mbit/s with headers), got {:.1} MB in {} packets ({:.2} Mbit/s)",
+        secs,
+        all.bytes as f64 / 1e6,
+        all.packets,
+        (all.bytes + 28 * all.packets) as f64 * 8.0 / 1e6 / secs,
+        all.tx_bytes as f64 / 1e6,
+        all.tx_packets,
+        (all.tx_bytes + 28 * all.tx_packets) as f64 * 8.0 / 1e6 / secs
+    );
+    if all.asked > 0 {
+        println!("  disc: {} grabs asked, {} granted, {} throws, {} shots", all.asked, all.granted, all.throws, all.shots);
+    }
+        if all.lost_tx + all.lost_rx > 0 {
         println!("  simulated loss: {} sent and {} received packets dropped", all.lost_tx, all.lost_rx);
     }
 }
@@ -456,6 +492,8 @@ fn net_send(sock: &std::sync::Arc<tokio::net::UdpSocket>, to: std::net::SocketAd
             r.lost_tx += 1;
             continue;
         }
+        r.tx_packets += 1;
+        r.tx_bytes += p.len() as u64;
         if net.delay.is_zero() && net.jitter.is_zero() {
             let _ = sock.try_send_to(&p, to);
             continue;
@@ -475,7 +513,7 @@ fn net_send(sock: &std::sync::Arc<tokio::net::UdpSocket>, to: std::net::SocketAd
 /// body), then player state every client frame (72 Hz), acks for whatever
 /// the server sends, and a disconnect at the end. Each state carries when
 /// it was sent and by whom, so the others can tell how old it is.
-async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: NetSim) -> Result<UdpReport> {
+async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: NetSim, play: bool) -> Result<UdpReport> {
     use crate::engine::msg::{CONNECT, DISCONNECT, ENTRANT_STATE, EQUIPMENT, JOIN_ACCEPTED, JOIN_COMPLETE, JOIN_REQUEST, PLAYER_STATE, SAVE_LOADOUT_REQUEST};
     let (_, mut t) = crate::decap::transports(&s.to_proto());
     let sock = std::sync::Arc::new(tokio::net::UdpSocket::bind("0.0.0.0:0").await?);
@@ -494,6 +532,7 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
     let mut buf = vec![0u8; 2048];
     let mut seq: u32 = 0;
     let mut last_from: std::collections::HashMap<u16, u64> = std::collections::HashMap::new();
+    let mut bot = play.then(|| ArenaBot::new(s.team));
     // ERS_PROBE_DUMP=<dir>: client 0 writes everything the server sends it
     // to <dir>/msgs.csv, in the columns --decode-netrec uses, so
     // tools/timeline.py reads our server's traffic as it reads native's.
@@ -527,6 +566,14 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
                 }
                 for m in &rx.reliable {
                     r.reliable += 1;
+                    if let Some(b) = bot.as_mut() {
+                        match m.type_ {
+                            JOIN_ACCEPTED => b.on_accepted(&m.data),
+                            crate::engine::msg::TOUCH_GRANTED => b.on_granted(&m.data),
+                            crate::engine::msg::TOUCH_DECLINED => b.on_declined(),
+                            _ => {}
+                        }
+                    }
                     if m.type_ == JOIN_ACCEPTED && !r.accepted {
                         r.accepted = true;
                         let mut entrant = [0u8; 0x80];
@@ -544,6 +591,9 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
                 }
                 for m in &rx.mailbox {
                     r.mailbox += 1;
+                    if m.type_ == crate::engine::msg::PHYSICS && let Some(b) = bot.as_mut() {
+                        b.on_disc(&m.data);
+                    }
                     if m.type_ != PLAYER_STATE || m.data.len() < 14 {
                         continue;
                     }
@@ -572,6 +622,9 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
                     if seq.is_multiple_of(144) {
                         t.queue_reliable(SAVE_LOADOUT_REQUEST, &[0; 8]);
                     }
+                    if r.complete && let Some(b) = bot.as_mut() {
+                        b.tick(&mut t);
+                    }
                 }
                 t.flush(&mut out);
                 net_send(&sock, server, &mut out, net, &mut r);
@@ -580,8 +633,279 @@ async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: 
     }
     r.secs = start.elapsed().as_secs_f64();
     r.resends = t.stats.resends;
+    if let Some(b) = &bot {
+        (r.asked, r.granted, r.throws, r.shots) = (b.asked, b.granted, b.throws, b.shots);
+    }
     t.queue_reliable(DISCONNECT, &[]);
     t.flush(&mut out);
     net_send(&sock, server, &mut out, NetSim::default(), &mut r);
     Ok(r)
+}
+
+/// A probe client playing arena's disc with the game's own messages: a grab
+/// is a touch request (`SR15NetTouchOwnershipTransferReliable`), the holder
+/// sends the disc's transform (`SR15NetPhysicsSimStateEvent`, held flag 2 in
+/// a hand, 0 thrown) and a throw is a release request then free flight.
+///
+/// It jousts for the server's disc once play is on, carries it toward the
+/// other goal, then passes (slow, mid-field) or shoots (mostly on target,
+/// some wide, bouncing off the back wall). Defenders grab shots coming at
+/// their goal (saves), anyone grabs slow passes (catches, interceptions) and
+/// sometimes a carried disc (steals). Goals, resets and the stats all come
+/// from the server, as for real players.
+pub struct ArenaBot {
+    team: i16,
+    slot: Option<u16>,
+    generation: u16,
+    seq: u16,
+    /// The disc reset count to send (the server's, from grants and states).
+    resets: u8,
+    hold: Option<Hold>,
+    seen: Option<Seen>,
+    /// When the server's own disc was last seen with play on.
+    free_at: Option<Instant>,
+    /// The server's disc clock and when it was read, for our states' stamps.
+    clock: (u64, Instant),
+    asked_at: Option<Instant>,
+    next_joust: Instant,
+    pub asked: u64,
+    pub granted: u64,
+    pub throws: u64,
+    pub shots: u64,
+}
+
+struct Hold {
+    pos: [f32; 3],
+    vel: [f32; 3],
+    thrown: bool,
+    since: Instant,
+    carry_s: f32,
+    bounced: bool,
+}
+
+struct Seen {
+    owner: u16,
+    pos: [f32; 3],
+    vel: [f32; 3],
+    held: bool,
+    stamp: u32,
+    at: Instant,
+}
+
+const FRAME_S: f32 = 1.0 / 72.0;
+const NOBODY: u32 = u32::MAX;
+
+fn rnd() -> f32 {
+    rand::random::<f32>()
+}
+
+impl ArenaBot {
+    pub fn new(team: i16) -> Self {
+        let now = Instant::now();
+        Self {
+            team,
+            slot: None,
+            generation: 0,
+            seq: 0,
+            resets: 0,
+            hold: None,
+            seen: None,
+            free_at: None,
+            clock: (0, now),
+            asked_at: None,
+            next_joust: now,
+            asked: 0,
+            granted: 0,
+            throws: 0,
+            shots: 0,
+        }
+    }
+
+    /// +1: this team attacks the +z goal (blue); -1 orange.
+    fn attack(&self) -> f32 {
+        if self.team == 1 { -1.0 } else { 1.0 }
+    }
+
+    fn handle(&self) -> u32 {
+        (u32::from(self.generation) << 16) | u32::from(self.slot.unwrap_or(0))
+    }
+
+    /// `SNSLobbyJoinAcceptedv2`: [1][slot u64][generation u64]...
+    pub fn on_accepted(&mut self, d: &[u8]) {
+        if d.len() >= 17 {
+            self.slot = Some(u64::from_le_bytes(d[1..9].try_into().expect("8")) as u16);
+            self.generation = u64::from_le_bytes(d[9..17].try_into().expect("8")) as u16;
+        }
+    }
+
+    pub fn on_granted(&mut self, d: &[u8]) {
+        if d.len() < 0x1a {
+            return;
+        }
+        let owner = u32::from_le_bytes(d[8..12].try_into().expect("4"));
+        let flags = u16::from_le_bytes([d[0x18], d[0x19]]);
+        self.resets = (flags & 0xf) as u8;
+        self.asked_at = None;
+        if owner == self.handle() && self.hold.as_ref().is_none_or(|h| h.thrown) {
+            self.granted += 1;
+            let pos = self.seen.as_ref().map_or([0.0; 3], |s| s.pos);
+            self.hold = Some(Hold { pos, vel: [0.0; 3], thrown: false, since: Instant::now(), carry_s: 0.8 + 1.7 * rnd(), bounced: false });
+        }
+    }
+
+    pub fn on_declined(&mut self) {
+        self.asked_at = None;
+    }
+
+    /// A disc transform from the server: another player's, or its own.
+    pub fn on_disc(&mut self, d: &[u8]) {
+        let Some((owner, x, y, z)) = crate::engine::msg::disc_transform(d) else { return };
+        let word = u32::from_le_bytes([d[24], d[25], d[26], d[27]]);
+        let now = Instant::now();
+        self.resets = (word & 0xf) as u8;
+        let pos = [x as f32 / 1000.0, y as f32 / 1000.0, z as f32 / 1000.0];
+        if owner as usize >= crate::engine::session::MAX_SLOTS {
+            // The server's disc: play is on when its high nibble is 2.
+            let us = u64::from_le_bytes(d[8..16].try_into().expect("8"));
+            self.clock = (us, now);
+            self.free_at = ((word >> 4) & 0xf == 2).then_some(now);
+            self.hold = None;
+            self.seen = Some(Seen { owner, pos, vel: [0.0; 3], held: false, stamp: us as u32, at: now });
+            return;
+        }
+        if Some(owner) == self.slot {
+            return;
+        }
+        // Someone else simulates it now: ours is gone.
+        self.hold = None;
+        self.free_at = None;
+        let vel = match &self.seen {
+            Some(s) if s.owner == owner => {
+                let dt = now.duration_since(s.at).as_secs_f32().max(1e-3);
+                [0, 1, 2].map(|k| (pos[k] - s.pos[k]) / dt)
+            }
+            _ => [0.0; 3],
+        };
+        let stamp = u32::from_le_bytes(d[8..12].try_into().expect("4"));
+        self.seen = Some(Seen { owner, pos, vel, held: (word >> 8) & 0xf == 2, stamp, at: now });
+    }
+
+    fn touch(&mut self, new_owner: u32, believed: u32, stamp: u32, exclusive: bool) -> [u8; 0x30] {
+        self.seq = (self.seq % 0xfffe) + 1;
+        let mut r = [0u8; 0x30];
+        r[0..4].copy_from_slice(&crate::engine::msg::DISC_OBJECT_ID.to_le_bytes());
+        r[4..6].copy_from_slice(&self.seq.to_le_bytes());
+        r[8..12].copy_from_slice(&self.handle().to_le_bytes());
+        r[0x0c..0x10].copy_from_slice(&new_owner.to_le_bytes());
+        r[0x10..0x14].copy_from_slice(&believed.to_le_bytes());
+        r[0x18..0x20].copy_from_slice(&[0xff; 8]);
+        r[0x20..0x24].copy_from_slice(&stamp.to_le_bytes());
+        r[0x28] = u8::from(exclusive);
+        r
+    }
+
+    fn stamp(&self) -> u32 {
+        (self.clock.0 + self.clock.1.elapsed().as_micros() as u64) as u32
+    }
+
+    /// One client frame: what to send (reliable touch requests, the disc state).
+    pub fn tick(&mut self, t: &mut crate::engine::transport::Transport) {
+        use crate::engine::msg::{PHYSICS, TOUCH_XFER_RELIABLE};
+        let Some(slot) = self.slot else { return };
+        let now = Instant::now();
+        let me = self.handle();
+        let a = self.attack();
+        if let Some(mut h) = self.hold.take() {
+            let age = h.since.elapsed().as_secs_f32();
+            if !h.thrown {
+                // A carry: toward the other goal, wobbling with the hand.
+                h.pos[2] = (h.pos[2] + a * 3.0 * FRAME_S).clamp(-30.0, 30.0);
+                h.pos[0] = 1.2 * (age * 3.1).sin();
+                h.pos[1] = 0.6 * (age * 4.7).sin();
+                if age >= h.carry_s {
+                    let pass = rnd() < 0.25;
+                    let (aim, speed) = if pass {
+                        ([10.0 * rnd() - 5.0, 6.0 * rnd() - 3.0, h.pos[2] + a * 12.0], 8.0)
+                    } else if rnd() < 0.7 {
+                        self.shots += 1;
+                        ([1.6 * rnd() - 0.8, 1.6 * rnd() - 0.8, a * 38.0], 13.0 + 5.0 * rnd())
+                    } else {
+                        self.shots += 1;
+                        ([if rnd() < 0.5 { -5.0 } else { 5.0 }, 8.0 * rnd() - 4.0, a * 38.0], 13.0 + 5.0 * rnd())
+                    };
+                    let d = [0, 1, 2].map(|k| aim[k] - h.pos[k]);
+                    let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3);
+                    h.vel = d.map(|v| v / n * speed);
+                    h.thrown = true;
+                    h.since = now;
+                    self.throws += 1;
+                    let r = self.touch(NOBODY, me, self.stamp(), false);
+                    t.queue_reliable(TOUCH_XFER_RELIABLE, &r);
+                }
+            } else {
+                for k in 0..3 {
+                    h.pos[k] += h.vel[k] * FRAME_S;
+                }
+                // The back wall past the goal: one bounce.
+                if h.pos[2].abs() > 40.0 && !h.bounced {
+                    h.vel[2] = -0.7 * h.vel[2];
+                    h.bounced = true;
+                }
+            }
+            let mut d = [0u8; 64];
+            d[0..2].copy_from_slice(&slot.to_le_bytes());
+            d[2..4].copy_from_slice(&self.generation.to_le_bytes());
+            d[4..8].copy_from_slice(&crate::engine::msg::DISC_OBJECT_ID.to_le_bytes());
+            d[8..12].copy_from_slice(&self.stamp().to_le_bytes());
+            let held = if h.thrown { 0u32 } else { 2 };
+            d[24..28].copy_from_slice(&((held << 8) | (0x20 | u32::from(self.resets & 0xf))).to_le_bytes());
+            crate::engine::msg::write_disc_transform(&mut d, (h.pos[0] * 1000.0) as i32, (h.pos[1] * 1000.0) as i32, (h.pos[2] * 1000.0) as i32);
+            t.queue_mailbox(PHYSICS, 0x10 + u64::from(slot), &d);
+            // A thrown disc nobody took is left to the server after a while.
+            if !(h.thrown && h.since.elapsed() > Duration::from_secs(5)) {
+                self.hold = Some(h);
+            }
+            return;
+        }
+        if self.asked_at.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        // The server's disc in play: joust for it.
+        if self.free_at.is_some_and(|at| at.elapsed() < Duration::from_millis(300)) {
+            if now >= self.next_joust {
+                self.next_joust = now + Duration::from_millis(300 + (900.0 * rnd()) as u64);
+                let stamp = self.stamp();
+                self.ask(t, me, NOBODY, stamp);
+            }
+            return;
+        }
+        let Some(s) = &self.seen else { return };
+        if s.at.elapsed() > Duration::from_millis(300) || usize::from(s.owner) >= crate::engine::session::MAX_SLOTS {
+            return;
+        }
+        let (owner, stamp) = (u32::from(s.owner), s.stamp);
+        let speed = (s.vel[0] * s.vel[0] + s.vel[1] * s.vel[1] + s.vel[2] * s.vel[2]).sqrt();
+        // A shot coming at the goal this team defends (at -attack * 36 m).
+        let at_my_goal = !s.held && s.vel[2] * a < -5.0 && s.pos[2] * -a > 26.0;
+        // Per frame and player: about a third of the shots on goal saved.
+        let chance = if at_my_goal {
+            0.0025
+        } else if !s.held && speed < 10.0 {
+            0.02
+        } else if s.held {
+            0.0015
+        } else {
+            0.0
+        };
+        if rnd() < chance {
+            self.ask(t, me, owner, stamp);
+        }
+    }
+
+    fn ask(&mut self, t: &mut crate::engine::transport::Transport, me: u32, believed: u32, stamp: u32) {
+        let r = self.touch(me, believed, stamp, true);
+        t.queue_reliable(crate::engine::msg::TOUCH_XFER_RELIABLE, &r);
+        self.asked += 1;
+        self.asked_at = Some(Instant::now());
+    }
 }
