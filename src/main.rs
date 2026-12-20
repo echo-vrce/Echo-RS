@@ -187,6 +187,25 @@ struct Args {
     /// fifth share their team's five spawn points.
     #[arg(long, env = "ERS_ALLOW_8V8", value_parser = clap::builder::BoolishValueParser::new())]
     allow_8v8: bool,
+    /// Public arena bot fill at start (`off`, `even`: the short team gets
+    /// bots, `full`: every seat, a spectator alone included). `bot fill` on
+    /// stdin changes it live.
+    #[arg(long, env = "ERS_BOT_FILL", default_value = "even")]
+    bot_fill: String,
+    /// The fill's level (`very_easy` .. `very_hard`, or 1-7).
+    #[arg(long, env = "ERS_BOT_LEVEL")]
+    bot_level: Option<String>,
+    /// Seconds a team is short before the fill adds a bot.
+    #[arg(long, env = "ERS_BOT_FILL_WAIT", default_value_t = 8.0)]
+    bot_fill_wait: f32,
+    /// With `--bot-fill full`: players a team (4 for a 4v4). Default: a
+    /// team's maximum.
+    #[arg(long, env = "ERS_BOT_TEAM_SIZE")]
+    bot_team_size: Option<usize>,
+    /// A `bot_brain` DLL to play bots with, swapped in again each time it
+    /// is rebuilt (bots carry on mid-match). Default: the built-in brain.
+    #[arg(long, env = "ERS_BOT_BRAIN")]
+    bot_brain: Option<std::path::PathBuf>,
     /// Players whose voice no one hears, by platform id (`OVR_ORG-123`,
     /// comma-separated). `mute ID` / `unmute ID` on stdin change it live.
     #[arg(long, env = "ERS_MUTED", value_delimiter = ',')]
@@ -291,6 +310,12 @@ struct Args {
     /// 4v4). 0: all in one party, the first social channel.
     #[arg(long, default_value_t = 0)]
     probe_group: usize,
+
+    /// Probe: client 0 creates an in-game party after placement and invites
+    /// this account (Discord id or EVR account number). Tests tablet party
+    /// invites against Atlas.
+    #[arg(long)]
+    probe_invite: Option<u64>,
 
     /// God voice: a TCP port on 127.0.0.1 where the VM control app (through
     /// its SSH tunnel) sends the host's voice or music, played to every
@@ -491,6 +516,17 @@ async fn main() -> Result<()> {
     }
     engine::session::set_frame_hz(args.frame_hz);
     engine::session::set_allow_8v8(args.allow_8v8);
+    {
+        let line = format!("bot fill {} {} wait {}", args.bot_fill, args.bot_level.as_deref().unwrap_or(engine::bot::DEFAULT_LEVEL), args.bot_fill_wait);
+        match engine::bot::command(&line) {
+            Ok(what) => info!("{what}"),
+            Err(why) => anyhow::bail!("--bot-fill / --bot-level / --bot-fill-wait: {why}"),
+        }
+        engine::bot::set_fill_team(args.bot_team_size);
+        if let Some(p) = args.bot_brain.clone() {
+            engine::bot_host::watch(p);
+        }
+    }
     for id in args.muted.iter().filter(|s| !s.trim().is_empty()) {
         match engine::session::set_server_mute(id, true) {
             Some(_) => info!(id = id.trim(), "voice muted server-wide"),
@@ -508,8 +544,9 @@ async fn main() -> Result<()> {
     // `rules-reload [FILE]` (the game rules read again, live),
     // `disc-fill on|off` (held-disc gap filling),
     // `drain` (for an update: lock running matches, stop the idle servers,
-    // and exit once every one is empty), and `mute ID` / `unmute ID` (a
-    // player's voice, for everyone on the server).
+    // and exit once every one is empty), `mute ID` / `unmute ID` (a
+    // player's voice, for everyone on the server) and `bot ...` (arena bots:
+    // `bot add|remove|level <instance|all> ...`, `bot fill off|even|full`).
     let (limits_tx, mut limits_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, usize)>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
@@ -535,6 +572,14 @@ async fn main() -> Result<()> {
                 match engine::balance::reload(path.as_deref()) {
                     Ok(n) => tracing::info!(values = n, "game rules reloaded: running matches take them now"),
                     Err(e) => tracing::warn!("rules-reload: {e:#}"),
+                }
+                continue;
+            }
+            // `bot ...`: arena bots (see `engine::bot::command`).
+            if line.split_whitespace().next() == Some("bot") {
+                match engine::bot::command(&line) {
+                    Ok(what) => tracing::info!("bot: {what}"),
+                    Err(e) => tracing::warn!("{e}"),
                 }
                 continue;
             }
@@ -583,6 +628,7 @@ async fn main() -> Result<()> {
             udp: args.probe_udp,
             play: args.probe_play,
             group: args.probe_group,
+            invite: args.probe_invite,
             net: probe::NetSim {
                 loss_pct: args.probe_loss_pct.clamp(0.0, 100.0),
                 delay: Duration::from_millis(args.probe_delay_ms),

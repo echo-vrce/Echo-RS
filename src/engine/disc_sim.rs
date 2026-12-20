@@ -26,6 +26,10 @@ pub const REST_SPEED: f32 = 0.2;
 /// The longest step taken at once (s): a late frame doesn't throw the disc
 /// further than the walls are checked.
 pub const MAX_STEP: f32 = 0.1;
+/// The shields over the spawn tubes' mouths: the disc bounces off them,
+/// players fly through. Not in the level's collision; where real discs stop
+/// (arena recordings, 57 h: never past |z| 40.0).
+pub const SHIELD_Z: f32 = 39.9;
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -77,6 +81,17 @@ pub fn step(walls: Option<&Walls>, mut p: [f32; 3], mut v: [f32; 3], dt: f32) ->
                 left = 0.0;
             }
         }
+    }
+    (p, v)
+}
+
+/// `step` on `level`'s solid walls, and in the arena off the tube shields.
+pub fn step_on(level: u64, p: [f32; 3], v: [f32; 3], dt: f32) -> ([f32; 3], [f32; 3]) {
+    let (mut p, mut v) = step(super::walls::solid(level), p, v, dt);
+    if level == super::msg::LEVEL_ARENA && p[2].abs() > SHIELD_Z {
+        let s = p[2].signum();
+        p[2] = s * SHIELD_Z;
+        v = bounce(v, [0.0, 0.0, -s]);
     }
     (p, v)
 }

@@ -1,0 +1,19 @@
+[package]
+name = "bot_brain"
+version = "0.1.0"
+edition = "2024"
+description = "The arena bots' brain as a DLL the server swaps in live (`--bot-brain`). Same source as the server's built-in one."
+license = "MIT"
+publish = false
+
+[lib]
+path = "lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+rand = "0.8"
+serde_json = "1"
+
+[profile.release]
+debug = false
+incremental = true

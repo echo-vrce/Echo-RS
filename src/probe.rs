@@ -45,6 +45,9 @@ pub struct ProbeArgs {
     pub group: usize,
     /// The simulated network the UDP clients play over.
     pub net: NetSim,
+    /// After placement, client 0 creates an in-game (SNS) party and invites this account (a Discord id or an
+    /// EVR account number): the "fake friend" for testing tablet party invites against Atlas.
+    pub invite: Option<u64>,
 }
 
 pub struct Joined {
@@ -53,6 +56,8 @@ pub struct Joined {
     pub elapsed: Duration,
     pub success: SessionSuccess,
     pub entrants_reply: bool,
+    /// Our entrant id as the backend's entrants reply wrote it (wire order), when it came.
+    pub entrant: Option<[u8; 16]>,
     sockets: Vec<Ws>,
 }
 
@@ -127,14 +132,25 @@ pub async fn run(args: ProbeArgs) -> Result<()> {
             s.team.max(0)
         );
     }
+    // Keep every service socket read while holding: reading answers the server's websocket pings (nakama drops a
+    // socket that stops answering after about 25 s, which would end an invite test's party), and reports party
+    // events as they arrive.
+    let drains: Vec<_> = if args.hold.is_zero() {
+        Vec::new()
+    } else {
+        ok.iter_mut()
+            .flat_map(|j| std::mem::take(&mut j.sockets).into_iter().map(move |ws| (j.client, ws)))
+            .map(|(client, mut ws)| tokio::spawn(async move { drain(client, &mut ws).await }))
+            .collect()
+    };
     if args.udp && !ok.is_empty() {
         println!("\njoining over UDP and playing for {} s ...", args.hold.as_secs());
         let plays: Vec<_> = ok
             .iter()
             .map(|j| {
-                let (client, s, hold, xpid, net) = (j.client, j.success.clone(), args.hold, j.xpid, args.net);
+                let (client, s, hold, xpid, net, entrant) = (j.client, j.success.clone(), args.hold, j.xpid, args.net, j.entrant);
                 let play = args.play && args.mode == "arena";
-                tokio::spawn(async move { (client, udp_play(&s, xpid, client as u16, hold, net, play).await) })
+                tokio::spawn(async move { (client, udp_play(&s, xpid, entrant, client as u16, hold, net, play).await) })
             })
             .collect();
         let mut all = UdpReport::default();
@@ -182,6 +198,9 @@ pub async fn run(args: ProbeArgs) -> Result<()> {
     } else if !args.hold.is_zero() && !ok.is_empty() {
         println!("\nholding {} sockets for {} s ...", ok.len(), args.hold.as_secs());
         tokio::time::sleep(args.hold).await;
+    }
+    for d in drains {
+        d.abort();
     }
     for j in ok.iter_mut() {
         for ws in j.sockets.iter_mut() {
@@ -274,7 +293,7 @@ async fn client(args: &ProbeArgs, i: usize, xpid: XpId) -> Result<Joined> {
 
     // Profile.
     let mut w = Writer::new();
-    w.guid(session).xpid(xpid).json_nt(br#"{"defaultclientprofileid":"default","defaultserverprofileid":"default","unlocksetids":{"all":"rad15_live"},"statgroupids":{"arena":"rad15_live","combat":"rad15_live"}}"#);
+    w.guid(session).xpid(xpid).json_nt(br#"{"defaultclientprofileid":"default","defaultserverprofileid":"default","unlocksetids":{"all":{}},"statgroupids":{"arena":{},"combat":{}}}"#);
     send(&mut login, w, sym::LOGGED_IN_PROFILE_REQUEST).await?;
     let (s, _) = expect(&mut login, &[sym::LOGGED_IN_PROFILE_SUCCESS, sym::LOGGED_IN_PROFILE_FAILURE], 10, "profile").await?;
     if s != sym::LOGGED_IN_PROFILE_SUCCESS {
@@ -365,9 +384,70 @@ async fn client(args: &ProbeArgs, i: usize, xpid: XpId) -> Result<Joined> {
     let mut w = Writer::new();
     w.guid(session).xpid(xpid).guid(success.lobby_id).u64(symbol("DMO")).u64(1).xpid(xpid);
     send(&mut matching, w, sym::PLAYER_SESSIONS_REQUEST).await?;
-    let entrants_reply = expect(&mut matching, &[sym::ENTRANTS_V3], 5, "entrants").await.is_ok();
+    // The reply carries our entrant id (u8, xpid, guid), the one the game server checks with the backend.
+    let entrants = expect(&mut matching, &[sym::ENTRANTS_V3], 5, "entrants").await.ok();
+    let entrants_reply = entrants.is_some();
+    let entrant: Option<[u8; 16]> = entrants.and_then(|(_, p)| p.get(17..33).and_then(|b| b.try_into().ok()));
 
-    Ok(Joined { client: i, xpid, elapsed, success, entrants_reply, sockets: vec![login, config, matching] })
+    if let (Some(target), 0) = (args.invite, i) {
+        party_invite(&mut login, session, target).await?;
+    }
+
+    Ok(Joined { client: i, xpid, elapsed, success, entrants_reply, entrant, sockets: vec![login, config, matching] })
+}
+
+/// Read a held socket until it closes (answering pings), printing the party events a party-invite test watches for.
+async fn drain(client: usize, ws: &mut Ws) {
+    let names = [
+        "SNSPartyJoinNotify",
+        "SNSPartyLeaveNotify",
+        "SNSPartyInviteResponse",
+        "SNSPartyMemberUpdateNotify",
+        "SNSPartyDataUpdateNotify",
+    ];
+    let watch: Vec<(u64, &str)> = names.iter().map(|n| (symbol(n), *n)).collect();
+    loop {
+        match ws.ws.next().await {
+            Some(Ok(Message::Binary(b))) => {
+                if let Ok(parts) = sns::split(&b) {
+                    for (s, _) in parts {
+                        if let Some((_, n)) = watch.iter().find(|(w, _)| *w == s) {
+                            println!("client {client:>3}: {n}");
+                        }
+                    }
+                }
+            }
+            Some(Ok(Message::Close(c))) => {
+                println!("client {client:>3}: socket closed by the server ({c:?})");
+                return;
+            }
+            Some(Ok(_)) => {}
+            Some(Err(e)) => {
+                println!("client {client:>3}: socket error: {e}");
+                return;
+            }
+            None => return,
+        }
+    }
+}
+
+/// Create an in-game party on the login socket and invite `target`, as the tablet does: SNSPartyCreateRequest then
+/// SNSPartyInviteRequest, both the standard 0x28-byte payload (routing u64, local user guid, session u64, param u64).
+async fn party_invite(login: &mut Ws, session: Uuid, target: u64) -> Result<()> {
+    let (ok, fail) = (symbol("SNSPartyCreateSuccess"), symbol("SNSPartyCreateFailure"));
+    let mut w = Writer::new();
+    w.u64(0).guid(session).u64(0).u64(0);
+    send(login, w, symbol("SNSPartyCreateRequest")).await?;
+    let (s, p) = expect(login, &[ok, fail], 10, "party create").await?;
+    if s == fail {
+        bail!("party create refused");
+    }
+    let party = Reader::new(&p).u64().unwrap_or(0);
+    let mut w = Writer::new();
+    w.u64(0).guid(session).u64(0).u64(target);
+    send(login, w, symbol("SNSPartyInviteRequest")).await?;
+    println!("party {party:#018x} created; invite sent to {target}");
+    Ok(())
 }
 
 /// Simulated network for `--probe-udp`: packets lost each way, and a delay
@@ -513,16 +593,19 @@ fn net_send(sock: &std::sync::Arc<tokio::net::UdpSocket>, to: std::net::SocketAd
 /// body), then player state every client frame (72 Hz), acks for whatever
 /// the server sends, and a disconnect at the end. Each state carries when
 /// it was sent and by whom, so the others can tell how old it is.
-async fn udp_play(s: &SessionSuccess, xpid: XpId, id: u16, hold: Duration, net: NetSim, play: bool) -> Result<UdpReport> {
+async fn udp_play(s: &SessionSuccess, xpid: XpId, entrant: Option<[u8; 16]>, id: u16, hold: Duration, net: NetSim, play: bool) -> Result<UdpReport> {
     use crate::engine::msg::{CONNECT, DISCONNECT, ENTRANT_STATE, EQUIPMENT, JOIN_ACCEPTED, JOIN_COMPLETE, JOIN_REQUEST, PLAYER_STATE, SAVE_LOADOUT_REQUEST};
     let (_, mut t) = crate::decap::transports(&s.to_proto());
     let sock = std::sync::Arc::new(tokio::net::UdpSocket::bind("0.0.0.0:0").await?);
-    let server = std::net::SocketAddr::from((s.internal_ip, s.port));
+    // A backend may advertise an unspecified internal address (nakama sends 0.0.0.0 for a server registered on
+    // all interfaces); the external one is then the address to dial.
+    let ip = if s.internal_ip.is_unspecified() { s.external_ip } else { s.internal_ip };
+    let server = std::net::SocketAddr::from((ip, s.port));
     let mut r = UdpReport::default();
     let mut out = Vec::new();
     t.queue_reliable(CONNECT, &[0; 16]);
     let mut join = [0u8; 64];
-    join[17..33].copy_from_slice(Uuid::new_v4().as_bytes());
+    join[17..33].copy_from_slice(&entrant.unwrap_or_else(|| *Uuid::new_v4().as_bytes()));
     join[37..41].copy_from_slice(&(s.team.max(0) as u32).to_le_bytes());
     t.queue_reliable(JOIN_REQUEST, &join);
     t.flush(&mut out);

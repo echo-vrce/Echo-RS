@@ -18,6 +18,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::goal;
+mod bots;
 use super::msg::{self, *};
 use super::rules::{self, RULES, Rules, Target};
 use super::stats::{CombatStats, DiscTracker, Stat, Stats};
@@ -459,6 +460,8 @@ struct Peer {
     joined_at: Option<Instant>,
     /// Replicated-var acks logged so far (join trace).
     acks_logged: u32,
+    /// An arena bot the server plays itself (`bot.rs`): never told to the backend.
+    bot: bool,
 }
 
 /// A joust: the first grab after a centre launch, within this far of the
@@ -654,6 +657,7 @@ impl Peer {
             equipment: None,
             joined_at: None,
             acks_logged: 0,
+            bot: false,
             ping_dirty: false,
             echo_ages: VecDeque::with_capacity(ECHO_SAMPLES),
             echo_logged: Instant::now(),
@@ -941,6 +945,9 @@ struct Arena {
     parked: Option<(i32, i32, i32)>,
     /// When the holder's last disc state (or its grant) came in.
     disc_heard: Instant,
+    /// The grantee threw the disc (`granted` still names them, as the
+    /// disc's last holder, until the next grab).
+    let_go: bool,
     /// A parked disc still moving: the server simulates it (position m,
     /// velocity m/s; see `disc_sim`), and when it last stepped it.
     sim: Option<([f32; 3], [f32; 3])>,
@@ -1071,6 +1078,7 @@ impl Arena {
             frozen: None,
             parked: None,
             disc_heard: Instant::now(),
+            let_go: false,
             sim: None,
             sim_at: Instant::now(),
             awards_due: false,
@@ -1941,6 +1949,11 @@ pub struct Session {
     arena_checks: super::arena_checks::ArenaChecks,
     /// Games VeilNet showed have EchoCombat.
     ec_clients: HashSet<SocketAddr>,
+    /// Games that speak VeilNet over their game connection (msg::VEILNET):
+    /// VeilNet's answers to them go that way, never as raw packets.
+    veil_bcast: HashSet<SocketAddr>,
+    /// VeilNet packets that came over game connections, for the engine loop.
+    pub veil_inbox: Vec<(SocketAddr, u8, u32)>,
     /// Games given the stock gear tables (no EchoCombat seen yet): they get
     /// EchoCombat's if it shows up later.
     stock_balance: HashSet<SocketAddr>,
@@ -2066,6 +2079,17 @@ pub struct Session {
     frame_repeats: u32,
     frame_bursts: u32,
     frame_gaps: Vec<u32>,
+    /// The game server this session runs on (bot commands are addressed by it).
+    pub instance: u32,
+    /// Arena bots (`bot.rs`), and the number the next one gets.
+    bots: Vec<super::bot::Bot>,
+    bot_count: u16,
+    /// Public fill: since when a team has been short, or has a bot too many.
+    fill_short_since: Option<Instant>,
+    /// The arena phase as the bots last saw it, and since when.
+    bot_phase: Option<(Phase, Instant)>,
+    fill_extra_since: Option<Instant>,
+    fill_checked: Option<Instant>,
 }
 
 const MAX_FRAME_GAPS: usize = 16_384;
@@ -2110,6 +2134,9 @@ fn key32(v: &[u8]) -> [u8; 32] {
 
 /// A save-loadout report for the backend, from a peer's latest loadout.
 fn loadout_save(lobby: &str, p: &Peer, why: &str) -> Option<pb::Envelope> {
+    if p.bot {
+        return None;
+    }
     let slot = p.slot?;
     let Some(inst) = msg::parse_loadout(p.loadout.as_deref()?) else {
         warn!(slot, "could not read a changed loadout");
@@ -2361,6 +2388,8 @@ impl Session {
             arena_changed: HashMap::new(),
             arena_checks: Default::default(),
             ec_clients: HashSet::new(),
+            veil_bcast: HashSet::new(),
+            veil_inbox: Vec::new(),
             stock_balance: HashSet::new(),
             balance_wait: HashMap::new(),
             departed: HashMap::new(),
@@ -2421,6 +2450,13 @@ impl Session {
             frame_repeats: 0,
             frame_bursts: 0,
             frame_gaps: Vec::new(),
+            instance: 0,
+            bots: Vec::new(),
+            bot_count: 0,
+            fill_short_since: None,
+            bot_phase: None,
+            fill_extra_since: None,
+            fill_checked: None,
         }
     }
 
@@ -2448,7 +2484,7 @@ impl Session {
     }
 
     pub fn player_count(&self) -> usize {
-        self.peers.values().filter(|p| p.slot.is_some()).count()
+        self.peers.values().filter(|p| p.slot.is_some() && !p.bot).count()
     }
 
     /// Server frames this session has run (for the end-of-session log).
@@ -2478,6 +2514,7 @@ impl Session {
                     "ping_ms": p.t.ping_us().map(|u| (u + 500) / 1000),
                     "id": p.xpid.map(|x| crate::sns::XpId { platform: x[0], account: x[1] }.token()),
                     "muted": (!self.muted.is_empty() && self.muted.contains(&p.entrant_id)) || server_muted(p.xpid),
+                    "bot": p.bot.then(|| self.bots.iter().find(|b| b.slot.map(usize::from) == p.slot).map(|b| serde_json::json!({ "level": b.level, "auto": b.auto }))).flatten(),
                 })
             })
             .collect();
@@ -2496,6 +2533,7 @@ impl Session {
             "map": super::filter::level_label(self.info.level),
             "score": score,
             "players": players,
+            "bots_allowed": self.bots_allowed(),
         })
     }
 
@@ -2784,6 +2822,16 @@ impl Session {
         if let Some(p) = self.peers.get_mut(&to) {
             p.t.queue_reliable(ty, data);
         }
+    }
+
+    /// Does this game take VeilNet over its game connection?
+    pub fn veil_over_game(&self, to: SocketAddr) -> bool {
+        self.veil_bcast.contains(&to) && self.peers.contains_key(&to)
+    }
+
+    /// A VeilNet packet to a game over its game connection.
+    pub fn veil_send(&mut self, to: SocketAddr, d: &[u8]) {
+        self.reliable_to(to, VEILNET, d);
     }
 
     /// Everyone in the match (players and spectators).
@@ -3162,6 +3210,19 @@ impl Session {
                 self.relay_reliable(from, ty, d, true);
             }
             EMOTE if reliable => self.relay_reliable(from, ty, d, true),
+            // EchoCombat's VeilNet over the game's connection: never relayed,
+            // only an authenticated peer of this session gets here.
+            VEILNET if reliable => match super::veilnet::parse(d) {
+                Some((kind, id)) if self.peers.contains_key(&from) => {
+                    if self.veil_bcast.insert(from) {
+                        info!(%from, "VeilNet over the game connection");
+                    }
+                    if self.veil_inbox.len() < 256 {
+                        self.veil_inbox.push((from, kind, id));
+                    }
+                }
+                _ => debug!(%from, len = d.len(), "VeilNet message dropped (not a VeilNet packet)"),
+            },
             SENSOR_PING if reliable => self.relay_team(from, ty, d),
             _ if reliable && super::gear::handles(ty) => {
                 let outs = self.gear.on_message(from, ty, d, Instant::now());
@@ -3493,6 +3554,12 @@ impl Session {
         p.stage = Stage::AwaitingAccept;
         let eid = p.entrant_id;
         debug!(%from, slot, entrant = %eid, "join request");
+        if p.bot {
+            // The server's own player: nothing for the backend to accept.
+            self.assign_team(from);
+            self.send_join_sequence(from);
+            return;
+        }
         self.fleet_out.push(env(Em::LobbyEntrantConnected(pb::LobbyEntrantsConnectedMessage {
             lobby_session_id: self.info.lobby.to_string(),
             entrant_ids: vec![eid.to_string()],
@@ -3544,6 +3611,19 @@ impl Session {
         let social = self.social;
         let count = |s: &Self, t: u8| s.peers.values().filter(|p| p.stage == Stage::Joined && p.team == t).count();
         let (b, o) = (count(self, TEAM_BLUE), count(self, TEAM_ORANGE));
+        let Some(p) = self.peers.get(&addr) else { return };
+        if p.bot {
+            let team = self.bots.iter().find(|b| b.addr == addr).map_or(TEAM_BLUE, |b| b.team);
+            let used: Vec<u16> = self.peers.values().filter(|q| q.stage == Stage::Joined && q.team == team).map(|q| q.team_slot).collect();
+            let team_slot = (0..).find(|s| !used.contains(s)).unwrap_or(0);
+            let p = self.peers.get_mut(&addr).expect("present");
+            p.team = team;
+            p.team_slot = team_slot;
+            return;
+        }
+        if !social && self.make_room_for(addr, b, o) {
+            return self.assign_team(addr);
+        }
         let Some(p) = self.peers.get(&addr) else { return };
         let team = if social {
             TEAM_SOCIAL
@@ -4034,6 +4114,9 @@ impl Session {
             } else {
                 (ent.generation + 1) % 15
             };
+            if self.arena_level && release {
+                self.arena.let_go = true;
+            }
             if self.arena_level && !release {
                 // A joust is only won in the middle of the map, soon after a
                 // launch from the centre: a disc grabbed after it drifted
@@ -4060,6 +4143,7 @@ impl Session {
                     self.arena.granted_at = Instant::now();
                 }
                 self.arena.granted = new_owner;
+                self.arena.let_go = false;
                 self.arena.disc_heard = Instant::now();
                 // Native (headbutt of the parked disc, 2026-11-16): the server
                 // stops sending its own disc at the grant; the next disc state
@@ -4641,7 +4725,7 @@ impl Session {
     }
 
     fn check_body(&mut self, from: SocketAddr, d: &[u8]) {
-        if super::checks::mode() == super::checks::Mode::Off {
+        if super::checks::mode() == super::checks::Mode::Off || super::bot::is_bot_addr(&from) {
             return;
         }
         let Some(b) = super::replay::decode_body(d) else { return };
@@ -4653,7 +4737,7 @@ impl Session {
 
     /// A disc state from the player who has it, in play.
     fn check_disc(&mut self, from: SocketAddr, d: &[u8]) {
-        if super::checks::mode() == super::checks::Mode::Off || d.len() != 64 || self.arena.phase != Phase::Playing {
+        if super::checks::mode() == super::checks::Mode::Off || super::bot::is_bot_addr(&from) || d.len() != 64 || self.arena.phase != Phase::Playing {
             return;
         }
         let Some(b) = super::replay::decode_body(d) else { return };
@@ -4696,6 +4780,7 @@ impl Session {
     // ── Departures ─────────────────────────────────────────────────────────
 
     fn remove_peer(&mut self, addr: SocketAddr, code: pb::lobby_entrant_removed_message::Code) {
+        self.veil_bcast.remove(&addr);
         self.drop_peer(addr, Some(code));
     }
 
@@ -4725,7 +4810,10 @@ impl Session {
             self.parked_loadouts.retain(|(a, s)| *a != addr && *s != slot);
             self.roster_dirty = true;
         }
-        if p.stage != Stage::Handshake {
+        if p.bot {
+            self.bots.retain(|b| b.addr != addr);
+        }
+        if p.stage != Stage::Handshake && !p.bot {
             self.fleet_out.push(env(Em::LobbyEntrantRemoved(pb::LobbyEntrantRemovedMessage {
                 lobby_session_id: self.info.lobby.to_string(),
                 entrant_id: p.entrant_id.to_string(),
@@ -4733,6 +4821,7 @@ impl Session {
             })));
         }
         if !self.social
+            && !p.bot
             && self.close_at.is_none()
             && matches!(p.team, TEAM_BLUE | TEAM_ORANGE)
             && let Some(x) = p.xpid
@@ -4929,6 +5018,7 @@ impl Session {
             self.reloaded_at.map(|t| t + RELOAD_REPLICATION_WAIT + Duration::from_millis(1)),
             self.spectators_since.filter(|_| !self.social && self.close_at.is_none()).map(|t| t + SPECTATORS_ONLY_GRACE),
             self.close_due(now),
+            self.bots.iter().map(|b| b.next_at()).min(),
         ];
         times.into_iter().flatten().min()
     }
@@ -5931,6 +6021,17 @@ impl Session {
                 let untouched = holder == u32::MAX && self.arena.phase != Phase::Playing;
                 if !untouched && (gone || silent > DISC_SILENCE) {
                     self.arena.park_disc();
+                    // On from its last state by the time it went unheard: where
+                    // it is now, not where it was (it jumped back a second).
+                    if let Some((mut p, mut v)) = self.arena.sim {
+                        let mut left = silent.as_secs_f32().min(10.0);
+                        while left > 0.0 && (v[0] != 0.0 || v[1] != 0.0 || v[2] != 0.0) {
+                            let dt = left.min(super::disc_sim::MAX_STEP);
+                            (p, v) = super::disc_sim::step_on(self.info.level, p, v, dt);
+                            left -= dt;
+                        }
+                        self.arena.sim = Some((p, v));
+                    }
                     debug!(holder, gone, silent_ms = silent.as_millis() as u64, at = ?self.arena.parked, moving = ?self.arena.sim.map(|s| s.1), resets = self.arena.disc_resets, "disc holder gone or silent: the server takes the disc and simulates it");
                 }
             }
@@ -5976,7 +6077,7 @@ impl Session {
                 let now = Instant::now();
                 let dt = if frozen { 0.0 } else { now.saturating_duration_since(self.arena.sim_at).as_secs_f32() };
                 self.arena.sim_at = now;
-                let (p, v) = super::disc_sim::step(super::walls::solid(self.info.level), p, v, dt);
+                let (p, v) = super::disc_sim::step_on(self.info.level, p, v, dt);
                 self.arena.parked = Some(((p[0] * 1000.0).round() as i32, (p[1] * 1000.0).round() as i32, (p[2] * 1000.0).round() as i32));
                 self.arena.sim = (v != [0.0; 3]).then_some((p, v));
                 sim_vel = Some(v);
@@ -6154,12 +6255,11 @@ impl Session {
             self.arena.flight_fill = None;
             return;
         }
-        let walls = super::walls::solid(self.info.level);
         let Some(f) = self.arena.flight_fill.as_mut() else { return };
         // On from the last prediction (steps of at most `disc_sim::MAX_STEP`).
         while f.ahead < gap {
             let dt = (gap - f.ahead).min(Duration::from_secs_f32(super::disc_sim::MAX_STEP));
-            (f.p, f.v) = super::disc_sim::step(walls, f.p, f.v, dt.as_secs_f32());
+            (f.p, f.v) = super::disc_sim::step_on(self.info.level, f.p, f.v, dt.as_secs_f32());
             f.ahead += dt;
         }
         let mut d = f.state;
@@ -7934,11 +8034,11 @@ fn team_changed(slot: usize, team: u8, old: Option<u8>) -> [u8; 16] {
 }
 
 #[cfg(test)]
-mod server_mute_tests {
+pub(super) mod server_mute_tests {
     use super::*;
     use crate::engine::transport::SessionCrypto;
 
-    pub(super) fn joined_peer(entrant: Uuid) -> Peer {
+    pub(in crate::engine::session) fn joined_peer(entrant: Uuid) -> Peer {
         let c = SessionCrypto {
             out_flags: 0,
             out_aes: [0; 32],

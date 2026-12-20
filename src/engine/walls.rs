@@ -47,8 +47,10 @@ pub fn of(level: u64) -> Option<&'static Walls> {
     Some(cell.get_or_init(|| Walls::parse(bytes)))
 }
 
-/// What a loose object bounces off on `level`: its solid surfaces only.
-/// The arena's file for `of` also has bodies the disc flies through.
+/// What a loose object (and a body) bounces off on `level`: its solid
+/// surfaces only. The arena's file for `of` also has the grab cubes (10 cm,
+/// 144 of them) and a strip along the centre line, which real players fly
+/// through (arena recordings) and hands take hold of.
 pub fn solid(level: u64) -> Option<&'static Walls> {
     static ARENA_SOLID: OnceLock<Walls> = OnceLock::new();
     if level == super::msg::LEVEL_ARENA {
@@ -302,5 +304,22 @@ mod tests {
         }
         println!("{moves} moves, {crossed} through a wall");
         assert!(moves > 1000 && crossed * 100 < moves, "{crossed} of {moves}");
+    }
+}
+
+#[cfg(test)]
+mod alignment_probe {
+    /// Real players' head movements against the walls, as is and mirrored.
+    #[test]
+    #[ignore]
+    fn real_heads_against_the_walls() {
+        let dir = std::env::var("PROBE_DIR").unwrap();
+        let raw = std::fs::read(format!("{dir}/head_segs.f32")).unwrap();
+        let f: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let segs: Vec<([f32; 3], [f32; 3])> = f.chunks_exact(6).map(|s| ([s[0], s[1], s[2]], [s[3], s[4], s[5]])).collect();
+        let solid = super::Walls::parse(include_bytes!("data/arena_solid_collision.bin"));
+        let mirrored = super::Walls::parse(&std::fs::read(format!("{dir}/arena_solid_mirrored.bin")).unwrap());
+        let count = |w: &super::Walls| segs.iter().filter(|(a, b)| w.blocked(*a, *b, 0.0)).count();
+        println!("head segments {}: through the solid walls as is {}, mirrored {}", segs.len(), count(&solid), count(&mirrored));
     }
 }

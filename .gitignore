@@ -43,3 +43,5 @@ desktop.ini
 /launcher/target/
 /dist/
 launcher-setup.json
+/bot_brain/target/
+/target-arena/

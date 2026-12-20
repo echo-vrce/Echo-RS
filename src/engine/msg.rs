@@ -17,6 +17,12 @@ pub const PING_UPDATE: u64 = h("SBroadcasterPingUpdate");
 pub const KEEPALIVE: u64 = 0;
 pub const DISCONNECT: u64 = h("SBroadcasterDisconnectEvent");
 pub const RELIABLE_BATCH: u64 = h("SBroadcasterReliableBatchEvent");
+/// EchoCombat's VeilNet over the game's own (MAC'd, encrypted) connection:
+/// a reliable message whose body is the 16-byte VeilNet packet. The game has
+/// no listener for it; the EVR runtime hooks delivery (combat/veilnet.cpp,
+/// VEILNET_MSG). A server without this type logs it as unhandled and the
+/// client falls back to raw VeilNet packets.
+pub const VEILNET: u64 = h("SEchoCombatVeilNet");
 
 pub const JOIN_REQUEST: u64 = h("SNSLobbyJoinRequestv4");
 pub const JOIN_REJECTED: u64 = h("SNSLobbyJoinRejectedInternal");
