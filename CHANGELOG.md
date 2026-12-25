@@ -3,6 +3,17 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## 0.8.6 (2026-12-25)
+
+### Fixed
+- No more 5v3 in public arena matches. The server now counts who is really on
+  each team all through the match: when a team of five faces three or fewer,
+  the last to join the five goes to the other team at once. It happened when
+  two players joined the same team within 15 s, which was taken for a party
+  and let through, or when someone left a 5v4. Players who came as a party
+  stay together: the last who joined on their own is moved instead, if there
+  is one. Private and Combat matches keep the teams players ask for.
+
 ## 0.8.5 (2026-12-25)
 
 ### Fixed

@@ -4073,11 +4073,10 @@ impl Session {
             let other = |t: u8| if t == TEAM_BLUE { TEAM_ORANGE } else { TEAM_BLUE };
             let lopsided = |t: u8| {
                 let n = |x: u8| if x == TEAM_BLUE { b } else { o };
-                let public_arena = self.combat.is_none() && !self.arena.private;
                 let party_arriving = self.peers.iter().any(|(a, q)| {
-                    *a != addr && q.stage == Stage::Joined && q.team == t && q.requested_team == Some(t) && q.joined_at.is_some_and(|j| j.elapsed() <= PARTY_WINDOW)
+                    *a != addr && q.stage == Stage::Joined && q.team == t && q.requested_team == Some(t) && q.team_changed_at.is_none() && q.joined_at.is_some_and(|j| j.elapsed() <= PARTY_WINDOW)
                 });
-                public_arena && n(t) + 1 >= n(other(t)) + 2 && has_room(other(t)) && !party_arriving
+                self.public_arena() && n(t) + 1 >= n(other(t)) + 2 && has_room(other(t)) && !party_arriving
             };
             match p.requested_team {
                 Some(t @ (TEAM_BLUE | TEAM_ORANGE)) if has_room(t) && lopsided(t) => {
@@ -5950,6 +5949,7 @@ impl Session {
             self.remove_peer(a, pb::lobby_entrant_removed_message::Code::Timeout);
         }
 
+        self.even_public_arena();
         if self.roster_dirty {
             self.roster_dirty = false;
             self.compact_team_slots();
@@ -8794,6 +8794,53 @@ impl Session {
         !self.social && self.combat.as_ref().map_or(!self.arena.private, |c| !c.is_private())
     }
 
+    fn public_arena(&self) -> bool {
+        self.public_match() && self.combat.is_none()
+    }
+
+    /// Whether this player came with a party: a teammate the matchmaker put
+    /// on the same team joined within `PARTY_WINDOW` of them. Never one the
+    /// server moved, who is on this team by its choice alone.
+    fn came_with_party(&self, who: SocketAddr) -> bool {
+        let as_sent = |p: &Peer| p.stage == Stage::Joined && p.requested_team == Some(p.team) && p.team_changed_at.is_none();
+        let Some(p) = self.peers.get(&who).filter(|p| as_sent(p)) else { return false };
+        let Some(at) = p.joined_at else { return false };
+        self.peers.iter().any(|(a, q)| {
+            *a != who
+                && q.team == p.team
+                && as_sent(q)
+                && q.joined_at.is_some_and(|j| j.max(at).duration_since(j.min(at)) <= PARTY_WINDOW)
+        })
+    }
+
+    /// No 5v3 in a public arena match, however it came about (a party joining
+    /// a team that was already ahead of the backend's count, someone leaving
+    /// a 5v4): counted from who is in the match now, every frame. The last to
+    /// join the team of five goes to the other one; a party is left together
+    /// and the last who came on their own goes instead, if there is one.
+    fn even_public_arena(&mut self) {
+        if !self.public_arena() || self.close_at.is_some() || self.arena.phase == Phase::Over {
+            return;
+        }
+        let (b, o) = self.team_counts();
+        let (big, small) = if b > o { (TEAM_BLUE, TEAM_ORANGE) } else { (TEAM_ORANGE, TEAM_BLUE) };
+        if b.max(o) < 5 || b.abs_diff(o) < 2 {
+            return;
+        }
+        let last = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.stage == Stage::Joined && p.team == big)
+            .max_by_key(|(a, p)| (!self.came_with_party(**a), p.team_changed_at.max(p.joined_at), p.slot))
+            .map(|(a, p)| (*a, p.slot, p.xpid.is_some()));
+        // A game still connecting is moved once it has said who it is.
+        let Some((addr, Some(slot), true)) = last else { return };
+        info!(%addr, slot, blue = b, orange = o, team = small, "public arena uneven: last to join put on the other team");
+        self.move_team(addr, slot, big, small);
+        let reply = self.assign_team_reply(addr, small);
+        self.reliable_to(addr, ASSIGN_TEAM_RESPONSE, &reply);
+    }
+
     /// Whether `who` may be on `team` (blue or orange): it has room, and in a
     /// public match it would not end up with more players than the other
     /// team (counting neither with `who`).
@@ -9045,6 +9092,80 @@ mod server_mute_tests {
         let (mut s, _) = arena_with(&three_four);
         s.arena.private = true;
         assert_eq!(join(&mut s, 3, TEAM_ORANGE), TEAM_ORANGE, "private: as asked");
+    }
+
+    /// Public arena, 5v3 in the match itself: the last to join the five goes
+    /// to the other team at once, a party stays together, and private and
+    /// finished matches and smaller leads are left alone.
+    #[test]
+    fn a_public_arena_five_v_three_is_evened_at_once() {
+        let five_three: Vec<(u8, u8)> = (0..8).map(|i| (i, if i < 5 { TEAM_ORANGE } else { TEAM_BLUE })).collect();
+        // Seconds ago each of the first five joined, all sent to orange.
+        let setup = |teams: &[(u8, u8)], ago: [u64; 5]| {
+            let (mut s, a) = arena_with(teams);
+            let now = Instant::now();
+            for (i, x) in a.iter().enumerate() {
+                let p = s.peers.get_mut(x).unwrap();
+                p.requested_team = Some(p.team);
+                p.joined_at = now.checked_sub(Duration::from_secs(ago.get(i).copied().unwrap_or(300)));
+                assert!(p.joined_at.is_some());
+            }
+            (s, a)
+        };
+        let moved = |s: &Session, a: &[SocketAddr]| (0..5).filter(|i| s.peers[&a[*i]].team == TEAM_BLUE).collect::<Vec<_>>();
+
+        // Everyone on their own: the last one.
+        let (mut s, a) = setup(&five_three, [200, 160, 30, 120, 80]);
+        s.even_public_arena();
+        assert_eq!(moved(&s, &a), [2], "the last to join");
+        assert_eq!(s.team_counts(), (4, 4));
+        s.even_public_arena();
+        assert_eq!(moved(&s, &a), [2], "and nobody after that");
+
+        // The last two came together: the last who came alone.
+        let (mut s, a) = setup(&five_three, [200, 160, 120, 5, 2]);
+        s.even_public_arena();
+        assert_eq!(moved(&s, &a), [2], "the party of two stays together");
+
+        // One the server had put on orange is nobody's party.
+        let (mut s, a) = setup(&five_three, [100, 98, 95, 3, 1]);
+        s.peers.get_mut(&a[1]).unwrap().requested_team = Some(TEAM_BLUE);
+        s.even_public_arena();
+        assert_eq!(moved(&s, &a), [1], "back to the team the backend has them on");
+
+        // Nobody came alone: still no 5v3.
+        let (mut s, a) = setup(&five_three, [100, 98, 95, 3, 1]);
+        s.even_public_arena();
+        assert_eq!(moved(&s, &a), [4]);
+
+        // Still connecting: once their game has said who they are.
+        let (mut s, a) = setup(&five_three, [200, 160, 120, 80, 30]);
+        let x = s.peers.get_mut(&a[4]).unwrap().xpid.take();
+        s.even_public_arena();
+        assert_eq!(moved(&s, &a), [0usize; 0]);
+        s.peers.get_mut(&a[4]).unwrap().xpid = x;
+        s.even_public_arena();
+        assert_eq!(moved(&s, &a), [4]);
+
+        // A 5v4 is fine, until one of the four leaves.
+        let mut nine = five_three.clone();
+        nine.push((8, TEAM_BLUE));
+        let (mut s, a) = setup(&nine, [200, 160, 120, 80, 30]);
+        s.even_public_arena();
+        assert_eq!(s.team_counts(), (4, 5));
+        s.remove_peer(a[8], pb::lobby_entrant_removed_message::Code::Timeout);
+        s.even_public_arena();
+        assert_eq!(s.team_counts(), (4, 4));
+
+        // Not in a private match, nor once the match is over.
+        let (mut s, _) = setup(&five_three, [200, 160, 120, 80, 30]);
+        s.arena.private = true;
+        s.even_public_arena();
+        assert_eq!(s.team_counts(), (3, 5), "private: as asked");
+        let (mut s, _) = setup(&five_three, [200, 160, 120, 80, 30]);
+        s.arena.phase = Phase::Over;
+        s.even_public_arena();
+        assert_eq!(s.team_counts(), (3, 5), "over: left alone");
     }
 
     /// A party of three the matchmaker put on orange, joining one by one
