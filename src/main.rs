@@ -316,10 +316,13 @@ struct Args {
     #[arg(long, env = "ERS_GOD_VOICE_PORT")]
     god_voice_port: Option<u16>,
 
-    /// Held-disc gap filling off: while a lossy holder's disc states are
-    /// missing, the others see the disc stand still and jump, as before.
-    /// (On by default; `disc-fill on|off` changes it live.)
-    #[arg(long, env = "ERS_NO_DISC_FILL")]
+    /// Disc gap filling on: while a lossy player's disc states are missing,
+    /// the others see it moved on by the server's guess. Off by default, as
+    /// native guesses nothing (`disc-fill on|off` changes it live).
+    #[arg(long, env = "ERS_DISC_FILL")]
+    disc_fill: bool,
+    /// The default now; still taken so older start lines work.
+    #[arg(long, env = "ERS_NO_DISC_FILL", hide = true)]
     no_disc_fill: bool,
 
     /// Match replays: every arena match is written to this folder as a
@@ -797,7 +800,7 @@ async fn main() -> Result<()> {
     *hub.scale_tx.lock() = Some(wake_tx.clone());
     let _ = wake_tx.send(());
     let pool_task = tokio::spawn(pool.clone().run(wake_rx));
-    engine::session::set_disc_fill(!args.no_disc_fill);
+    engine::session::set_disc_fill(args.disc_fill && !args.no_disc_fill);
     if let Some(port) = args.god_voice_port {
         tokio::spawn(engine::god::listen(port));
     }

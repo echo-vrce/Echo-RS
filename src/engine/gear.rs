@@ -1496,6 +1496,7 @@ impl Gear {
     }
 
     /// A punch stuns only when the puncher is in the combat area.
+    #[cfg(test)]
     pub fn stun_allowed(&self, from: SocketAddr, _d: &[u8]) -> bool {
         self.inside.contains(&from)
     }

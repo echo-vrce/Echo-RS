@@ -25,12 +25,10 @@ const WINDOW: u16 = 511;
 /// A mailbox frame this little behind the last one taken is a late or
 /// repeated one and is dropped; any other frame is taken, however far ahead.
 const MB_STALE: u16 = 64;
-/// A mailbox frame up to this many frames ahead of the one expected is
-/// held for the missing ones (`Transport::mb_held`)...
-const MB_HOLD_AHEAD: u16 = 2;
-/// ...this long at most: packets reordered on the way come within a
-/// millisecond or two of each other; a client frame is 8-14 ms.
-const MB_HOLD: Duration = Duration::from_millis(6);
+/// Reliable resends (`Transport::rto`): one 120 Hz server frame at least, and
+/// native's 60 ms at most.
+const RESEND_MIN: Duration = Duration::from_micros(8_333);
+const RESEND_MAX: Duration = Duration::from_millis(60);
 /// Client receive buffer is 1264 bytes; leave room for MAC(32), seq, padding,
 /// header and the fragment index words.
 pub const MAX_CHUNK: usize = 1264 - 32 - 8 - 16 - 8 - 4;
@@ -150,9 +148,6 @@ pub struct Transport {
     /// Gaps (µs) between the peer's mailbox frames: its send cadence.
     mb_gaps: VecDeque<u32>,
     last_mb_in: Option<Instant>,
-    /// A mailbox frame that came ahead of the one expected, waiting
-    /// `MB_HOLD` for it: (frame, body, when it came).
-    mb_held: Option<(u16, Vec<u8>, Instant)>,
     parked: BTreeMap<u16, Vec<u8>>,
     fragments: HashMap<(bool, u16), (u16, Vec<Option<Vec<u8>>>)>,
     dstid: u8,
@@ -315,7 +310,6 @@ impl Transport {
             rtt_fresh: false,
             mb_gaps: VecDeque::with_capacity(RTT_SAMPLES),
             last_mb_in: None,
-            mb_held: None,
             rel_expect: 0,
             mb_expect: 0,
             rel_acked: 0,
@@ -433,41 +427,9 @@ impl Transport {
             // that as old dropped every frame until the ring came round again,
             // freezing the player's body for everyone.
             let behind = ring_ahead(frame, self.mb_expect);
-            let skipped = ring_ahead(self.mb_expect, frame);
             if behind == 0 || behind > MB_STALE {
-                // A frame or two ahead of the one expected: the missing one
-                // may only be late (packets reordered on the way). Its
-                // records are deltas on the frame before, so taking this one
-                // first and dropping the late one would leave every delta
-                // after it undecodable. Hold it a moment for the missing one.
-                if behind != 0 && (1..=MB_HOLD_AHEAD).contains(&skipped) && self.last_mb_in.is_some() {
-                    match self.mb_held.take() {
-                        None => {
-                            self.mb_held = Some((frame, body, Instant::now()));
-                            return Some(out);
-                        }
-                        // A second frame ahead: take both in order.
-                        Some((hf, hb, _)) => {
-                            if ring_ahead(hf, frame) <= MB_STALE {
-                                self.accept_mailbox(hf, &hb, &mut out.mailbox);
-                                self.accept_mailbox(frame, &body, &mut out.mailbox);
-                            } else {
-                                self.accept_mailbox(frame, &body, &mut out.mailbox);
-                                self.accept_mailbox(hf, &hb, &mut out.mailbox);
-                            }
-                            return Some(out);
-                        }
-                    }
-                }
+                // As native: what was skipped is lost, and is not waited for.
                 self.accept_mailbox(frame, &body, &mut out.mailbox);
-                // The frame held for this one comes next.
-                if let Some((hf, hb, _)) = self.mb_held.take() {
-                    if ring_ahead(self.mb_expect, hf) <= MB_STALE {
-                        self.accept_mailbox(hf, &hb, &mut out.mailbox);
-                    } else {
-                        self.stats.mb_late += 1;
-                    }
-                }
             } else {
                 self.stats.mb_late += 1;
             }
@@ -499,19 +461,6 @@ impl Transport {
             }
             self.mb_gaps.push_back(gap.as_micros() as u32);
         }
-    }
-
-    /// A mailbox frame held for a missing one before it (`MB_HOLD`): once
-    /// held that long, the missing one counts as lost and this one's
-    /// messages come out. Called every server frame.
-    pub fn release_held(&mut self) -> Vec<DecodedMessage> {
-        let mut out = Vec::new();
-        if self.mb_held.as_ref().is_some_and(|h| h.2.elapsed() >= MB_HOLD)
-            && let Some((f, b, _)) = self.mb_held.take()
-        {
-            self.accept_mailbox(f, &b, &mut out);
-        }
-        out
     }
 
     fn decode_into(&mut self, reliable: bool, frame: &[u8], out: &mut Vec<DecodedMessage>) {
@@ -727,15 +676,16 @@ impl Transport {
         self.retained.front().is_some_and(|r| r.first.elapsed() > ACK_TIMEOUT)
     }
 
-    /// The reliable resend timeout: 1.5 round trips plus 10 ms, within
-    /// 40..500 ms. The round trip is the larger of the reliable channel's own
-    /// (only never-resent frames are timed) and the mailbox acks'. A 60 ms
-    /// ceiling here resent every frame two or three times to anyone with a
-    /// ping over 60 ms, which was most players.
+    /// The reliable resend timeout, native's (`SBroadcasterData::SendReliable`,
+    /// 0x00f8b5d0): 60 ms or two round trips, whichever is shorter. Past a
+    /// ping of 60 ms a frame can go out more than once before its ack is
+    /// here; native accepts that so a lost stun or grab is late by 60 ms, not
+    /// by a round trip and a half. The round trip is the larger of the
+    /// reliable channel's own (only never-resent frames are timed) and the
+    /// mailbox acks'. Native looks once a server frame, so never sooner.
     fn rto(&self) -> Duration {
         let measured = self.rtt_samples.iter().copied().min().map_or(Duration::ZERO, |us| Duration::from_micros(u64::from(us)));
-        let rtt = self.srtt.max(measured);
-        (rtt * 3 / 2 + Duration::from_millis(10)).clamp(Duration::from_millis(40), Duration::from_millis(500))
+        (self.srtt.max(measured) * 2).clamp(RESEND_MIN, RESEND_MAX)
     }
 
     /// When the next reliable resend is due, if anything waits for an ack.
@@ -877,6 +827,7 @@ impl Transport {
     /// One mailbox message in a frame of its own, sent now instead of with
     /// the next server frame (the disc in flight: everything else queued
     /// keeps its place and its timing).
+    #[cfg(test)]
     pub fn mailbox_now(&mut self, ty: u64, key: u64, data: &[u8], out: &mut Vec<Vec<u8>>) {
         let held = std::mem::replace(&mut self.queued_mailbox, vec![(ty, key, data.to_vec())]);
         // The held records keep waiting: their wait is not over.
@@ -1058,10 +1009,10 @@ mod tests {
         assert!(told(&mut server, &mut player).is_empty());
     }
 
-    /// Mailbox frames that come out of order are put back in order: the
-    /// one ahead waits for the missing one, and nothing is dropped as late.
+    /// As native: a mailbox frame ahead of the one expected is taken at once,
+    /// the missing one counts as lost, and is dropped if it still comes.
     #[test]
-    fn reordered_mailbox_frames_are_taken_in_order() {
+    fn a_missing_mailbox_frame_is_not_waited_for() {
         let (mut tx, mut rx) = pair();
         let packet = |tx: &mut Transport, b: u8| {
             let mut out = Vec::new();
@@ -1071,29 +1022,22 @@ mod tests {
         let first = |r: Option<Received>| r.unwrap().mailbox.iter().map(|m| m.data[0]).collect::<Vec<_>>();
         let (p1, p2, p3) = (packet(&mut tx, 1), packet(&mut tx, 2), packet(&mut tx, 3));
         assert_eq!(first(rx.receive(&p1)), vec![1]);
-        assert_eq!(first(rx.receive(&p3)), Vec::<u8>::new(), "held for frame 2");
-        assert_eq!(first(rx.receive(&p2)), vec![2, 3]);
-        let d = rx.link_window();
-        assert_eq!((d.late, d.frame_loss_pct), (0, 0.0));
+        assert_eq!(first(rx.receive(&p3)), vec![3], "not held for frame 2");
+        assert_eq!(rx.stats.mb_lost, 1);
+        assert_eq!(first(rx.receive(&p2)), Vec::<u8>::new());
+        assert_eq!(rx.stats.mb_late, 1);
     }
 
-    /// A frame held for one that never comes is let out after `MB_HOLD`,
-    /// the missing one counted as lost.
+    /// Native's resend times: twice the round trip on a short link, 60 ms on
+    /// any other.
     #[test]
-    fn a_held_frame_is_let_out_when_the_missing_one_never_comes() {
-        let (mut tx, mut rx) = pair();
-        let packet = |tx: &mut Transport, b: u8| {
-            let mut out = Vec::new();
-            tx.mailbox_now(0x1234, 7, &[b; 16], &mut out);
-            out.pop().unwrap()
-        };
-        let (p1, _lost, p3) = (packet(&mut tx, 1), packet(&mut tx, 2), packet(&mut tx, 3));
-        rx.receive(&p1);
-        rx.receive(&p3);
-        assert!(rx.release_held().is_empty(), "not yet");
-        rx.mb_held.as_mut().unwrap().2 -= MB_HOLD;
-        assert_eq!(rx.release_held().iter().map(|m| m.data[0]).collect::<Vec<_>>(), vec![3]);
-        assert_eq!(rx.stats.mb_lost, 1);
+    fn reliable_frames_are_resent_when_native_resends_them() {
+        let (mut tx, _) = pair();
+        for (rtt, wait) in [(2, 8_333), (10, 20_000), (25, 50_000), (30, 60_000), (100, 60_000), (300, 60_000)] {
+            tx.srtt = Duration::from_millis(rtt);
+            tx.rtt_samples.clear();
+            assert_eq!(tx.rto(), Duration::from_micros(wait), "{rtt} ms");
+        }
     }
 
     /// A mailbox frame that comes 50 ms or more after the one before is a

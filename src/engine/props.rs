@@ -11,7 +11,7 @@
 //! | 4..8 | how often the server has put it back where it starts |
 //! | 8 | asleep |
 //! | 9 | held in a hand |
-//! | 10 | held exclusively |
+//! | 10 | its owner has it by contact (a head, a body), not by hand |
 //! | 11..18 | entry number (the touch request's entry id) |
 //! | 75, 94, 113 | position, 19-bit millimetres + 250000 |
 //!
@@ -81,7 +81,7 @@ const GEN_BITS: usize = 4;
 const PUT_BIT: usize = 4;
 const ASLEEP: usize = 8;
 const HELD: usize = 9;
-const EXCLUSIVE: usize = 10;
+const BY_CONTACT: usize = 10;
 const ENTRY_BIT: usize = 11;
 const ENTRY_BITS: usize = 7;
 
@@ -680,7 +680,7 @@ impl Entry {
         self.stale = Some(field(&self.record, 0, GEN_BITS));
         set_field(&mut self.record, 0, GEN_BITS, generation);
         set_bit(&mut self.record, HELD, false);
-        set_bit(&mut self.record, EXCLUSIVE, false);
+        set_bit(&mut self.record, BY_CONTACT, false);
         let b = self.body();
         let moving = len(b.v) >= body::STILL || len(b.w) >= 1.0;
         self.sim = moving.then(|| (b, Instant::now()));
@@ -1402,7 +1402,7 @@ impl Props {
         set_spin(&mut e.record, x.sat.spin);
         set_bit(&mut e.record, ASLEEP, false);
         set_bit(&mut e.record, HELD, false);
-        set_bit(&mut e.record, EXCLUSIVE, false);
+        set_bit(&mut e.record, BY_CONTACT, false);
         if e.record != before {
             e.fresh = e.fresh.max(1);
         }

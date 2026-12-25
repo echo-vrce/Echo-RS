@@ -3,6 +3,33 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
+## Unreleased (branch `match-native`)
+
+The rules below now follow the game's own server, read from its code.
+
+### Changed
+- Player movement, blocks and the disc go on to the others with the next
+  server frame. Nothing is held back to even out a clump, put back in order,
+  or sent a second time. A player state that is older than the last one from
+  that player is dropped, and so is a spectator's.
+- A lost reliable message (a stun, a grab) is sent again after 60 ms or two
+  round trips, whichever is shorter. On higher pings it used to wait one and a
+  half round trips.
+- Every stun goes through except one on a spectator. The server no longer
+  drops stuns in the lobby outside the brawler room, during goal celebrations,
+  or on a player using PHASE SHIFT.
+- Grabs, for the disc and lobby props: whoever asks must know who has the
+  object now, or they are declined. It no longer matters whether it is in a
+  hand, how long ago it changed owner, or who had it last. Spectators can't
+  take anything.
+- Lobby props nobody owns are all sent 45 times a second, moving or not.
+- A gap in the disc's states is no longer filled with the server's own guess.
+  `--disc-fill` (or `disc-fill on` while running) turns that back on.
+
+### Fixed
+- The server read a grab by hand as a grab by contact, and the other way
+  round.
+
 ## 0.8.6 (2026-12-25)
 
 ### Fixed
