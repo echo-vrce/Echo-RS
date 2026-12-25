@@ -1098,6 +1098,21 @@ mod tests {
         assert!(rx.stats.net_loss_pct() < 10.0);
     }
 
+    /// The christmas lobby's 36 objects in one message (1304 bytes, as
+    /// native's): two packets, one message again at the other end.
+    #[test]
+    fn a_state_message_over_a_packet_arrives_whole() {
+        let (mut tx, mut rx) = pair();
+        let body: Vec<u8> = (0..1304u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        for _ in 0..3 {
+            let mut out = Vec::new();
+            tx.mailbox_now(0x1234, 7, &body, &mut out);
+            assert_eq!(out.len(), 2);
+            let got: Vec<_> = out.iter().filter_map(|p| rx.receive(p)).flat_map(|r| r.mailbox).collect();
+            assert!(got.len() == 1 && got[0].data == body);
+        }
+    }
+
     /// A lagging player's frame counter far ahead (a long stall): his body
     /// must still update, not freeze until the ring comes round.
     #[test]

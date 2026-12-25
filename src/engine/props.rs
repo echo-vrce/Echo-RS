@@ -44,8 +44,8 @@
 //!
 //! Steering is not native's. In the recording the ship tumbled at 40 to
 //! 190 degrees a second and its heading followed neither the controller's
-//! orientation nor its turning, so what turns it could not be worked out
-//! from one flight. Here the ship turns to face the way the controller
+//! orientation nor its turning: its spin changed in sudden kicks that fit
+//! nothing the controller did, so what turns it is unknown. Here the ship turns to face the way the controller
 //! faces. It bounces off the lobby's walls and knocks what it hits.
 //!
 //! ## Whose an object is
@@ -58,8 +58,8 @@
 //! is then in two places at once.
 //!
 //! What a client still sends of an object that is another's by then, or the
-//! server's again, is neither used nor passed on ([`Props::accepts`]): under
-//! the same generation it would pull everyone's object back.
+//! server's again, is neither used nor passed on (`Session::lobby_objects`):
+//! it would pull everyone's object back.
 //!
 //! An object the server puts back where it starts (a snowball at the cube
 //! sat's stop, `xmas.rs`) counts bits 4..8 on by one, awake for a second:
@@ -134,12 +134,6 @@ const HOME_AWAKE: Duration = Duration::from_secs(1);
 /// The lobby disc, in the one set the stock and christmas lobbies do not
 /// share: the same object, in the same place, in both.
 pub const SHARED_ENTRY: u32 = 0;
-/// An object whose state just changed goes out with this many sends in a
-/// row, moving or not: they may be lost.
-const FRESH: u8 = 8;
-/// The most objects in one message: with its frame's own bytes it has to fit
-/// one packet (`transport::MAX_CHUNK`), beside a few small ones.
-const MESSAGE_MAX: usize = 28;
 /// The fastest the wire's velocity goes (m/s, each axis), less a little.
 const PROP_SPEED_MAX: f32 = 78.0;
 /// A bullet that has hit nothing is gone after this long.
@@ -169,13 +163,15 @@ pub const FURY_ENGINE_OFF: u64 = 0x2ff3_0d22_8abc_7948;
 /// recorded flight.
 const FURY_THRUST: f64 = 1.40;
 const FURY_DRAG: f64 = 1.31;
-/// Engine off it coasts: native's velocity stays constant for seconds after
-/// the release and is still 0.07 m/s fifteen seconds on (1/s).
-const FURY_COAST_DRAG: f64 = 0.12;
+/// Engine off it coasts at the same speed until it hits something (native: 40 s
+/// at 0.10 m/s in one recording; in the other it even crept from 0.07 to 0.13). Slower than this (m/s) when it touches
+/// something, it stays there: native's last bumps left it 0.03 to 0.044.
+const FURY_REST: f64 = 0.045;
 /// How fast the ship turns to the held controller's facing (1/s). Not native's.
 const FURY_TURN: f64 = 4.0;
-/// Let go, it keeps turning the way it was, slowing (1/s).
-const FURY_SPIN_DRAG: f64 = 0.4;
+/// Let go, it keeps turning the way it was: `dw/dt = -FURY_SPIN_DRAG * w^3`.
+/// Both recordings fit it: 3.55 to 2.65 rad/s in 3.8 s, 1.87 to 1.03 in 40 s.
+const FURY_SPIN_DRAG: f64 = 0.008;
 const FURY_STOPPED: f64 = 0.02;
 const FURY_SPIN_STOPPED: f64 = 0.05;
 
@@ -249,15 +245,16 @@ pub const LOBBY_BARRIER_VARS: [(u16, u64); 11] = [
     (68, 0x5cf2_3bc0_390a_7b54),
 ];
 
-/// An object whose owner has sent no record of it for this long is the
-/// server's again. A client stops sending what it threw once it comes to
-/// rest (native's server simulates it from there); still counted as that
-/// client's, nobody sent it at all, and a player who joined later saw it
-/// where it started.
+/// With `--prop-takeback`: an object whose owner has sent no record of it for
+/// this long is the server's again. Native has no such rule: a client sends
+/// what it owns all the time, lying still or not (the longest gap in its
+/// recordings was 0.8 s), and keeps it until it leaves.
 const SILENCE: Duration = Duration::from_secs(2);
 
-/// An object nobody has touched for this long goes back where it started,
-/// as native's lobby does every 5 minutes.
+/// An object nobody has touched for this long goes back where it started. The
+/// lobby disc also when its last player's game still has it, counted from when
+/// it left their hand: native took it back after 300.2 s. The Fury's
+/// controller was still its player's after 305 s, so not every object.
 const RESPAWN_UNTOUCHED: Duration = Duration::from_secs(5 * 60);
 
 // -- The quarter court's goal ------------------------------------------------
@@ -591,8 +588,6 @@ struct Entry {
     was: Option<[f32; 3]>,
     /// Put back where it starts: asleep from then on.
     awake_until: Option<Instant>,
-    /// Sends left that carry it whether or not it moves.
-    fresh: u8,
     /// A snowball that broke: hidden and out of the way until the cube sat
     /// makes a new one.
     broken: bool,
@@ -613,7 +608,7 @@ impl Entry {
     fn new(record: Record, owner: Option<SocketAddr>) -> Self {
         let heard = owner.map(|_| Instant::now());
         let place = position(&record);
-        Self { clear: place, fits: place, other: place, rattle: Rattle::at(place, Instant::now()), jammed: false, record, owner, heard, sim: None, home: record, touched: Instant::now(), loose: None, held: false, lay: None, stale: None, was: None, awake_until: None, fresh: 0, broken: false }
+        Self { clear: place, fits: place, other: place, rattle: Rattle::at(place, Instant::now()), jammed: false, record, owner, heard, sim: None, home: record, touched: Instant::now(), loose: None, held: false, lay: None, stale: None, was: None, awake_until: None, broken: false }
     }
 
     /// Back where it started. Its touch generation stays: clients count
@@ -628,7 +623,6 @@ impl Entry {
         self.was = None;
         self.awake_until = Some(now + HOME_AWAKE);
         self.touched = now;
-        self.fresh = FRESH;
     }
 
     /// Where it can have got to in the lobby it does not fly in now (`walls`).
@@ -692,7 +686,6 @@ impl Entry {
         set_bit(&mut self.record, ASLEEP, false);
         self.awake_until = (!moving).then(|| Instant::now() + HOME_AWAKE);
         self.touched = Instant::now();
-        self.fresh = FRESH;
     }
 
     /// A new owner's from where it is now.
@@ -770,12 +763,6 @@ impl Entry {
         set_bit(&mut self.record, ASLEEP, false);
         self.awake_until = Some(now + HOME_AWAKE);
         self.touched = now;
-        self.fresh = FRESH;
-    }
-
-    /// Something has it moving: its state goes out with every send.
-    fn moving(&self) -> bool {
-        self.sim.is_some() || !bit(&self.record, ASLEEP) && (velocity(&self.record) != [0.0; 3] || spin_of(&self.record) != [0.0; 3])
     }
 
     /// Knocked: `dv` (m/s) on top of what it moves at.
@@ -808,7 +795,6 @@ impl Entry {
         if self.awake_until.is_some_and(|t| now >= t) {
             self.awake_until = None;
             set_bit(&mut self.record, ASLEEP, self.sim.is_none());
-            self.fresh = FRESH;
         }
         let Some((mut b, at)) = self.sim else { return };
         b.fly(walls, shape, now.saturating_duration_since(at).as_secs_f32());
@@ -823,7 +809,6 @@ impl Entry {
         self.write(&b);
         self.sim = b.moving().then_some((b, now));
         if self.sim.is_none() {
-            self.fresh = FRESH;
         }
     }
 }
@@ -837,8 +822,6 @@ struct Set {
     id: u32,
     key_base: u64,
     entries: Vec<Entry>,
-    /// Which sleeping object the next message starts at.
-    turn: usize,
 }
 
 /// The lobby disc as the other season's objects see it: one of their set,
@@ -848,7 +831,6 @@ pub struct Lent {
     record: Record,
     /// A player's: not the server's to send.
     owned: bool,
-    fresh: bool,
 }
 
 pub struct Props {
@@ -966,7 +948,7 @@ impl Props {
     pub fn season(xmas: bool) -> Self {
         let sets: Vec<Set> = if xmas { xmas_baselines() } else { baselines() }
             .iter()
-            .map(|(id, key_base, d)| Set { id: *id, key_base: *key_base, entries: records(d).into_iter().map(|record| Entry::new(record, None)).collect(), turn: 0 })
+            .map(|(id, key_base, d)| Set { id: *id, key_base: *key_base, entries: records(d).into_iter().map(|record| Entry::new(record, None)).collect() })
             .collect();
         let now = Instant::now();
         let (fury, fury_ctl) = if xmas { (super::xmas::FURY, super::xmas::FURY_CONTROLLER) } else { (FURY, FURY_CONTROLLER) };
@@ -1037,7 +1019,6 @@ impl Props {
                 let (walls, shape) = (rooms.of(id, n), body::shape(self.xmas.is_some(), id, n));
                 if e.through(walls) || e.body().depth(walls, shape) > STUCK {
                     e.put_at(e.clear, now);
-                    e.fresh = FRESH;
                     e.was = None;
                 }
                 (e.clear, e.fits) = (position(&e.record), position(&e.record));
@@ -1338,7 +1319,6 @@ impl Props {
             e.write(&t.b);
             e.was = Some(t.b.p);
             e.touched = now;
-            e.fresh = FRESH;
             set_bit(&mut e.record, ASLEEP, false);
             if t.ship {
                 if let Some(f) = self.flight.as_mut() {
@@ -1404,7 +1384,6 @@ impl Props {
         set_bit(&mut e.record, HELD, false);
         set_bit(&mut e.record, BY_CONTACT, false);
         if e.record != before {
-            e.fresh = e.fresh.max(1);
         }
         if let Some(Did::Snowball(n)) = did {
             x.events.extend(x.timers.snowball());
@@ -1433,7 +1412,7 @@ impl Props {
     /// The lobby disc, for the season that does not have it (`lend`).
     pub fn shared_disc(&self) -> Option<Lent> {
         let e = self.entry(SHARED_ENTRY as u8)?;
-        Some(Lent { record: e.record, owned: e.owner.is_some(), fresh: e.moving() || e.fresh > 0 })
+        Some(Lent { record: e.record, owned: e.owner.is_some() })
     }
 
     /// The shared disc as it is now: these objects are knocked by it, and
@@ -1579,18 +1558,6 @@ impl Props {
         self.sets.iter().any(|s| s.id == set)
     }
 
-    /// Whether a state of an object under touch generation `sent` is of now:
-    /// the touch table's `current`, or (nobody ever asked for it) the
-    /// object's own. A little behind is its owner's own (`owned`) from before
-    /// the last grants reached it (a catch and a throw are one each), or a
-    /// late one of a player who no longer has it.
-    pub fn accepts(&self, set: u32, entry: u32, sent: u8, current: Option<u8>, owned: bool) -> bool {
-        let own = || self.sets.iter().find(|s| s.id == set)?.entries.iter().find(|e| u32::from(entry_of(&e.record)) == entry).map(|e| generation_of(&e.record));
-        let Some(current) = current.or_else(own) else { return true };
-        let behind = (u32::from(current) + GENERATIONS - u32::from(sent) % GENERATIONS) % GENERATIONS;
-        behind == 0 || behind > GENERATIONS / 2 || owned && behind <= 4
-    }
-
     /// The lobby vars this server changed, and whether any changed since
     /// the last call.
     pub fn vars(&mut self) -> (&[(u64, u64)], bool) {
@@ -1616,6 +1583,13 @@ impl Props {
             }
             Shot::Blast { at, radius, damage } => {
                 let reach = radius + PROP_RADIUS;
+                // Native (`CR15NetExplosionCS::ApplyAreaForce`) takes what it
+                // reaches from the player whose game has it, unless it is in
+                // their hand, and then pushes it.
+                self.release(|set, e| {
+                    let p = position(&e.record);
+                    set == COMBAT_SET && !bit(&e.record, HELD) && (0..3).map(|k| (p[k] as f32 - at[k]).powi(2)).sum::<f32>().sqrt() < reach
+                });
                 for e in self.combat_props() {
                     let away: [f32; 3] = position(&e.record).map(|x| x as f32);
                     let away: [f32; 3] = std::array::from_fn(|k| away[k] - at[k]);
@@ -1670,8 +1644,8 @@ impl Props {
     ///
     /// Whoever holds its controller steers: the ship turns to the
     /// controller's facing with or without the trigger. The trigger
-    /// (`pilot`) is the engine: thrust along the nose. Let go, it coasts and
-    /// keeps turning, slowing down, then sleeps.
+    /// (`pilot`) is the engine: thrust along the nose. Let go, it coasts on and
+    /// keeps turning until it comes to rest against something.
     pub fn step(&mut self, now: Instant) {
         self.qc_step(now);
         self.sat_step(now);
@@ -1728,11 +1702,11 @@ impl Props {
                 f.spin = angular_velocity(before, f.rot, dt);
             }
         } else {
-            let k = (-dt * FURY_SPIN_DRAG).exp();
+            let k = 1.0 / (1.0 + 2.0 * FURY_SPIN_DRAG * f.spin.iter().map(|x| x * x).sum::<f64>() * dt).sqrt();
             f.spin = f.spin.map(|x| x * k);
         }
         let push = if thrust { nose(f.rot).map(|x| x * FURY_THRUST) } else { [0.0; 3] };
-        let drag = if thrust { FURY_DRAG } else { FURY_COAST_DRAG };
+        let drag = if thrust { FURY_DRAG } else { 0.0 };
         for k in 0..3 {
             f.vel[k] += (push[k] - drag * f.vel[k]) * dt;
         }
@@ -1740,7 +1714,7 @@ impl Props {
         // Steered, it turns as the hand says; coasting, as it tumbles.
         let spin = if aim.is_some() { [0.0; 3] } else { f.spin };
         let mut b = Body { p: f.pos.map(|x| x as f32), v: f.vel.map(|x| x as f32), q: f.rot.map(|x| x as f32), w: spin.map(|x| x as f32) };
-        b.glide(walls, shape, dt as f32);
+        let touched = b.glide(walls, shape, dt as f32);
         let (pos, vel) = (b.p, b.v);
         if aim.is_none() {
             (f.rot, f.spin) = (b.q.map(f64::from), b.w.map(f64::from));
@@ -1756,7 +1730,7 @@ impl Props {
         }
         (f.pos, f.vel) = (pos.map(f64::from), vel.map(f64::from));
         let len = |v: &[f64; 3]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        let stopped = aim.is_none() && len(&f.vel) < FURY_STOPPED && len(&f.spin) < FURY_SPIN_STOPPED;
+        let stopped = aim.is_none() && (touched && len(&f.vel) < FURY_REST || len(&f.vel) < FURY_STOPPED && len(&f.spin) < FURY_SPIN_STOPPED);
         let (pos, vel, rot, spin) = if stopped { (f.pos, [0.0; 3], f.rot, [0.0; 3]) } else { (f.pos, f.vel, f.rot, f.spin) };
         if stopped {
             self.flight = None;
@@ -1766,7 +1740,6 @@ impl Props {
             e.sim = None;
             e.awake_until = None;
             if stopped {
-                e.fresh = FRESH;
             }
             set_position(&mut e.record, pos);
             set_velocity(&mut e.record, vel);
@@ -1863,8 +1836,18 @@ impl Props {
     }
 
     /// Objects nobody has had for `RESPAWN_UNTOUCHED`, away from where
-    /// they start, go back there (the Fury too, unless it is flying).
+    /// they start, go back there (the Fury too, unless it is flying), and the
+    /// lobby disc that long after its player let go of it.
     fn respawn_untouched(&mut self, now: Instant) {
+        let lost = |set: u32, e: &Entry| {
+            set == FURY_SET && u32::from(entry_of(&e.record)) == SHARED_ENTRY && !e.at_home() && e.loose.is_some_and(|t| now.saturating_duration_since(t) >= RESPAWN_UNTOUCHED)
+        };
+        if self.sets.iter().any(|s| s.entries.iter().any(|e| e.owner.is_some() && lost(s.id, e))) {
+            self.release(lost);
+            if let Some(e) = self.entry_mut(SHARED_ENTRY as u8) {
+                e.go_home(now);
+            }
+        }
         let flying = self.flight.is_some() || self.pilot.is_some();
         let (fury, sat) = (self.fury, self.xmas.as_ref().map(|_| super::xmas::SAT));
         for s in &mut self.sets {
@@ -1897,47 +1880,32 @@ impl Props {
         self.release(|_, e| e.owner == Some(who));
     }
 
-    /// Objects their owners stopped sending, or that only rattle in a wall in
-    /// their owner's game: the server sends them from here on, asleep where
+    /// With `--prop-takeback` (not native's): objects their owners stopped
+    /// sending, or that only rattle in a wall in their owner's game: the server sends them from here on, asleep where
     /// they were last reported (or out of the wall).
     pub fn expire(&mut self, now: Instant) {
         let (christmas, fury) = (self.xmas.is_some(), self.fury);
         self.release(|set, e| e.jammed && !flown(christmas, fury, set, entry_of(&e.record)) || e.heard.is_none_or(|t| now.saturating_duration_since(t) > SILENCE));
     }
 
-    /// The objects no client owns, one message a set at most: `(mailbox key,
-    /// body)`. Every send has what moves or just changed; every `slow` one
-    /// also as many of the sleeping ones as fit, taking turns. All of them in
-    /// every send was a message of two packets for the christmas set.
-    pub fn broadcast(&mut self, frame: u64, stamp: u32, slow: bool) -> Vec<(u64, Vec<u8>)> {
+    /// The objects no client owns, moving or not, one message a set: `(mailbox
+    /// key, body)`. As native, however many they are: the christmas lobby's
+    /// 36 are over a packet, and go as two (`transport::packetize`).
+    pub fn broadcast(&mut self, frame: u64, stamp: u32) -> Vec<(u64, Vec<u8>)> {
         let lent = self.lent.map(|l| l.0);
         self.sets
-            .iter_mut()
+            .iter()
             .filter_map(|s| {
-                let mut all: Vec<(bool, Record)> = Vec::with_capacity(s.entries.len() + 1);
-                all.extend(lent.filter(|l| s.id == FURY_SET && !l.owned).map(|l| (l.fresh, l.record)));
-                for e in s.entries.iter_mut().filter(|e| e.owner.is_none()) {
-                    all.push((e.fresh > 0 || e.moving(), e.record));
-                    e.fresh = e.fresh.saturating_sub(1);
-                }
-                let (hot, rest): (Vec<usize>, Vec<usize>) = (0..all.len()).partition(|&i| all[i].0);
-                // `n` of them, from where the last message left off.
-                let from = s.turn;
-                let some = |of: &[usize], n: usize| (0..n.min(of.len())).map(|k| of[(from + k) % of.len()]).collect::<Vec<_>>();
-                let mut pick = some(&hot, MESSAGE_MAX);
-                let asleep = if slow { some(&rest, MESSAGE_MAX - pick.len()) } else { Vec::new() };
-                s.turn = from.wrapping_add(if asleep.is_empty() { pick.len() } else { asleep.len() });
-                pick.extend(asleep);
-                if pick.is_empty() {
+                let shared = lent.filter(|l| s.id == FURY_SET && !l.owned).map(|l| l.record);
+                let mine: Vec<Record> = shared.into_iter().chain(s.entries.iter().filter(|e| e.owner.is_none()).map(|e| e.record)).collect();
+                if mine.is_empty() {
                     return None;
                 }
-                pick.sort_unstable();
                 let mut head = [0u8; 16];
                 head[..4].copy_from_slice(&[0xff; 4]);
                 head[4..8].copy_from_slice(&s.id.to_le_bytes());
                 // The high word stays 0, as the clients' own stamps have it.
                 head[8..12].copy_from_slice(&stamp.to_le_bytes());
-                let mine: Vec<Record> = pick.into_iter().map(|i| all[i].1).collect();
                 Some((s.key_base + (frame % 180) * 0x11, message_of(&head, &mine)))
             })
             .collect()
@@ -2053,10 +2021,10 @@ mod tests {
     #[test]
     fn the_christmas_lobby_has_its_own_objects_fury_and_cube_sat() {
         let mut p = Props::season(true);
-        let mut sent: Vec<u8> = (0..2).flat_map(|i| records(&p.broadcast(i, 0, true)[0].1)).map(|r| entry_of(&r)).collect();
+        let mut sent: Vec<u8> = records(&p.broadcast(0, 0)[0].1).iter().map(entry_of).collect();
         sent.sort_unstable();
         sent.dedup();
-        assert_eq!(sent.len(), 36, "all of them within two messages");
+        assert_eq!(sent.len(), 36, "all of them in one message");
         assert_eq!((p.fury, p.fury_ctl), (28, 44));
         assert!(p.entry(28).is_some() && p.entry(44).is_some());
         let sat = |p: &Props| p.entry(super::super::xmas::SAT).expect("sat").record;
@@ -2091,15 +2059,15 @@ mod tests {
     #[test]
     fn an_object_its_owner_stopped_sending_is_the_servers_again() {
         let mut p = Props::new();
-        let all = records(&p.broadcast(0, 0, true)[0].1).len();
+        let all = records(&p.broadcast(0, 0)[0].1).len();
         let mut r = records(&baselines()[0].2)[0];
         set_bit(&mut r, HELD, true);
         p.observe(addr(), &message(&r));
         let now = Instant::now();
         p.expire(now);
-        assert_eq!(records(&p.broadcast(0, 0, true)[0].1).len(), all - 1);
+        assert_eq!(records(&p.broadcast(0, 0)[0].1).len(), all - 1);
         p.expire(now + SILENCE + Duration::from_millis(100));
-        let sent = records(&p.broadcast(0, 0, true)[0].1);
+        let sent = records(&p.broadcast(0, 0)[0].1);
         assert_eq!(sent.len(), all);
         let back = sent.iter().find(|x| entry_of(x) == entry_of(&r)).expect("entry");
         assert!(!bit(back, HELD) && !bit(back, ASLEEP), "awake for a second more (native)");
@@ -2241,7 +2209,7 @@ mod tests {
         assert!((at[1] - home[1]).abs() < 1.5 && (at[2] - home[2]).abs() < 1.5, "{at:?}");
         assert!(!bit(&p.entry(FURY).expect("fury").record, ASLEEP));
         // It is in what the server sends.
-        assert_eq!(records(&p.broadcast(0, 0, true)[0].1).iter().filter(|r| entry_of(r) == FURY).count(), 1);
+        assert_eq!(records(&p.broadcast(0, 0)[0].1).iter().filter(|r| entry_of(r) == FURY).count(), 1);
         // Trigger and controller let go: the engine var drops, the ship coasts on.
         p.on_event(addr(), FURY_ENGINE_OFF, 0);
         assert_eq!(p.vars(), (&[(VAR_FURY_ENGINE, 0)][..], true));
@@ -2255,8 +2223,12 @@ mod tests {
         }
         assert!(p.active());
         assert!(speed(&p) > before * 0.6, "{} {before}", speed(&p));
-        // And sleeps in the end.
-        for _ in 0..(60 * 120) {
+        // As native's: no slower in the open, and asleep once it lies against
+        // something.
+        for _ in 0..(30 * 60 * 120) {
+            if !p.active() {
+                break;
+            }
             now += tick;
             p.step(now);
         }
@@ -2396,7 +2368,7 @@ mod tests {
     #[test]
     fn untouched_sets_are_sent_as_native_sent_them() {
         let mut p = Props::new();
-        let out = p.broadcast(0, 0, true);
+        let out = p.broadcast(0, 0);
         assert_eq!(out.len(), 3);
         for ((_, _, native), (_, ours)) in baselines().iter().zip(&out) {
             assert_eq!(ours.len(), native.len());
@@ -2409,7 +2381,7 @@ mod tests {
     #[test]
     fn a_taken_object_leaves_the_servers_list_and_returns_asleep() {
         let mut p = Props::new();
-        let before = p.broadcast(0, 0, true)[0].1.len();
+        let before = p.broadcast(0, 0)[0].1.len();
         // A client's message for the main disc (entry 0), held: one record, 64 bytes.
         let mut rec = records(&baselines()[0].2)[0];
         set_bit(&mut rec, ASLEEP, false);
@@ -2421,12 +2393,12 @@ mod tests {
             set_bit(&mut d, HEAD * 8 + k, bit(&rec, k));
         }
         p.observe(addr(), &d);
-        let during = &p.broadcast(0, 0, true)[0].1;
+        let during = &p.broadcast(0, 0)[0].1;
         assert!(during.len() < before);
         assert_eq!(u32::from_le_bytes(during[16..20].try_into().expect("4")), 17 * COUNT_UNIT);
         p.forget(addr());
         p.step(Instant::now() + HOME_AWAKE);
-        let after = &p.broadcast(0, 0, true)[0].1;
+        let after = &p.broadcast(0, 0)[0].1;
         assert_eq!(after.len(), before);
         let recs = records(after);
         let disc = recs.iter().find(|r| entry_of(r) == 0).expect("entry 0");
@@ -3033,50 +3005,80 @@ mod tests {
         assert!((hit(14, 15, 10.0, true) - 10.0).abs() < 0.5, "in a hand it pushes along, no faster");
     }
 
-    /// No message is over a packet, whatever moves; everything asleep still
-    /// goes round within a few of them; and the disc is in both lobbies'.
+    /// Every object nobody owns is in every send, moving or not, one message a
+    /// set as native's (its christmas lobby: 1304 bytes); the disc is in both
+    /// lobbies'.
     #[test]
-    fn messages_fit_a_packet() {
+    fn everything_unowned_is_in_every_send() {
         let (mut shared, mut p) = (Props::new(), Props::christmas());
         assert!(p.entry(0).is_none() && shared.entry(0).is_some());
         p.lend(shared.shared_disc());
-        let max = super::super::transport::MAX_CHUNK - 24;
-        let of = |b: &[(u64, Vec<u8>)]| records(&b[0].1).iter().map(entry_of).collect::<Vec<_>>();
-        let (a, b) = (p.broadcast(0, 7, true), p.broadcast(1, 7, true));
-        assert_eq!(a[0].1[8..16], [7, 0, 0, 0, 0, 0, 0, 0], "a 32-bit stamp");
-        let mut seen = [of(&a), of(&b)].concat();
-        seen.sort_unstable();
-        seen.dedup();
-        assert_eq!(seen.len(), 36);
-        assert!(a[0].1.len() <= max && b[0].1.len() <= max);
-        assert!(p.broadcast(2, 7, false).is_empty() && shared.broadcast(2, 7, false).is_empty(), "nothing moves: nothing between");
-        // The sat alone moving is one object a send.
-        let t = Instant::now();
-        (0..400).for_each(|i| p.step(t + Duration::from_micros(8333 * i)));
-        assert_eq!(of(&p.broadcast(3, 7, false)), [xmas::SAT]);
-        // Everything at once: all of it within two sends, each in one packet.
-        for e in &mut p.sets[0].entries {
-            e.push([1.0, 0.0, 0.0], t);
+        let of = |b: &[(u64, Vec<u8>)]| records(&b[0].1).iter().map(entry_of).collect::<std::collections::BTreeSet<_>>().len();
+        for i in 0..3 {
+            let a = p.broadcast(i, 7);
+            assert_eq!(a[0].1[8..16], [7, 0, 0, 0, 0, 0, 0, 0], "a 32-bit stamp");
+            assert_eq!((of(&a), a[0].1.len()), (36, 1304));
         }
-        let (a, b) = (p.broadcast(4, 7, false), p.broadcast(5, 7, false));
-        assert!(a[0].1.len() <= max && b[0].1.len() <= max, "{} {}", a[0].1.len(), b[0].1.len());
-        let mut seen = [of(&a), of(&b)].concat();
-        seen.sort_unstable();
-        seen.dedup();
-        assert_eq!(seen.len(), 35);
+        let mut disc = shared.entry(0).unwrap().record;
+        set_bit(&mut disc, HELD, true);
+        shared.observe(addr(), &message(&disc));
+        p.lend(shared.shared_disc());
+        assert_eq!(of(&p.broadcast(4, 7)), 35, "a player's: theirs to send");
     }
 
+    /// Native: the lobby disc goes home 300 s after it left its last player's
+    /// hand, though that player's game still has it and sends it; the Fury's
+    /// controller was left lying longer than that.
     #[test]
-    fn late_states_are_told_from_new_ones() {
-        let p = Props::new();
-        let ok = |sent, current, owned| p.accepts(FURY_SET, 4, sent, current, owned);
-        assert!(ok(3, Some(3), false) && ok(3, Some(3), true));
-        assert!(!ok(3, Some(4), false), "from before the server took it back");
-        assert!(ok(3, Some(4), true), "its new owner's, from just before the grant");
-        assert!(ok(3, Some(5), true) && ok(14, Some(1), true), "caught and thrown before the first grant was back");
-        assert!(!ok(3, Some(9), true), "older than that");
-        assert!(ok(0, Some(14), false), "ahead of us, round the end");
-        assert!(ok(0, None, false) && !ok(14, None, false), "never asked for: the object's own");
+    fn the_disc_a_player_let_go_of_goes_home_after_five_minutes() {
+        let mut p = Props::new();
+        for entry in [SHARED_ENTRY as u8, FURY_CONTROLLER] {
+            let mut rec = p.entry(entry).unwrap().record;
+            let home = position(&rec);
+            set_position(&mut rec, [home[0] + 1.0, home[1], home[2]]);
+            set_bit(&mut rec, HELD, true);
+            p.observe(addr(), &message(&rec));
+            p.step(Instant::now() + RESPAWN_UNTOUCHED * 2);
+            assert_eq!(p.entry(entry).unwrap().owner, Some(addr()), "in a hand, however long");
+            set_bit(&mut rec, HELD, false);
+            p.observe(addr(), &message(&rec));
+            let left = p.entry(entry).unwrap().loose.unwrap();
+            p.observe(addr(), &message(&rec));
+            let (before, put) = (generation_of(&rec), field(&rec, PUT_BIT, 4));
+            p.step(left + RESPAWN_UNTOUCHED - Duration::from_millis(100));
+            assert!(p.entry(entry).unwrap().owner.is_some() && p.take_back().is_empty());
+            p.step(left + RESPAWN_UNTOUCHED);
+            let e = p.entry(entry).unwrap();
+            if entry == FURY_CONTROLLER {
+                assert!(e.owner.is_some());
+                continue;
+            }
+            assert!(e.owner.is_none() && e.at_home());
+            assert_eq!((u32::from(generation_of(&e.record)), field(&e.record, PUT_BIT, 4)), ((u32::from(before) + 1) % GENERATIONS, (put + 1) % GENERATIONS));
+            assert_eq!(p.take_back().len(), 1);
+        }
+    }
+
+    /// Native: an explosion takes a prop from the player whose game has it and
+    /// pushes it, unless it is in a hand or out of reach.
+    #[test]
+    fn a_blast_takes_what_nobody_holds() {
+        for (held, off, taken) in [(false, 0.5, true), (true, 0.5, false), (false, 50.0, false)] {
+            let mut p = Props::new();
+            let set = p.sets.iter().find(|s| s.id == COMBAT_SET).expect("combat set");
+            let mut rec = set.entries[0].record;
+            let entry = entry_of(&rec);
+            set_bit(&mut rec, HELD, held);
+            let mut d = message(&rec);
+            d[4..8].copy_from_slice(&COMBAT_SET.to_le_bytes());
+            p.observe(addr(), &d);
+            let at = position(&rec).map(|x| x as f32);
+            p.shoot(Shot::Blast { at: [at[0] - off, at[1], at[2]], radius: 3.0, damage: 20.0 }, Instant::now());
+            let e = super::tests::at(&p, COMBAT_SET, entry);
+            assert_eq!(e.owner.is_none(), taken, "held {held}, {off} m off");
+            assert_eq!(velocity(&e.record)[0] > 0.0, taken);
+            assert_eq!(p.take_back().len(), usize::from(taken));
+        }
     }
 
     /// A snowball that broke is hidden for everyone (its var, sent again every

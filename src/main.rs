@@ -325,6 +325,12 @@ struct Args {
     #[arg(long, env = "ERS_NO_DISC_FILL", hide = true)]
     no_disc_fill: bool,
 
+    /// Take a lobby prop back from a player whose game stopped sending it, or
+    /// has it jittering in a wall. Off by default: native leaves it theirs
+    /// (`prop-takeback on|off` changes it live).
+    #[arg(long, env = "ERS_PROP_TAKEBACK")]
+    prop_takeback: bool,
+
     /// Match replays: every arena match is written to this folder as a
     /// `.butter` file (Spark ButterReplays v3) the Demo Viewer opens. Off when unset.
     #[arg(long, env = "ERS_REPLAY_DIR")]
@@ -533,7 +539,8 @@ async fn main() -> Result<()> {
     // The launcher changes a running server by writing lines to its stdin:
     // `frame-hz N`, `servers MAX KEPT` (most at once, kept running),
     // `rules-reload [FILE]` (the game rules read again, live),
-    // `disc-fill on|off` (held-disc gap filling),
+    // `disc-fill on|off` (held-disc gap filling), `prop-takeback on|off`
+    // (lobby props a player's game went quiet about or jammed in a wall),
     // `drain` (for an update: lock running matches, stop the idle servers,
     // and exit once every one is empty), `mute ID` / `unmute ID` (a
     // player's voice, for everyone on the server), `game-rule GAMES RULE
@@ -560,6 +567,11 @@ async fn main() -> Result<()> {
             if let (Some("disc-fill"), Some(v @ ("on" | "off"))) = (line.split_whitespace().next(), line.split_whitespace().nth(1)) {
                 engine::session::set_disc_fill(v == "on");
                 tracing::info!(on = v == "on", "held-disc gap filling");
+                continue;
+            }
+            if let (Some("prop-takeback"), Some(v @ ("on" | "off"))) = (line.split_whitespace().next(), line.split_whitespace().nth(1)) {
+                engine::session::set_prop_takeback(v == "on");
+                tracing::info!(on = v == "on", "taking back quiet and jammed lobby props");
                 continue;
             }
             if line.split_whitespace().next() == Some("game-balance") {
@@ -801,6 +813,7 @@ async fn main() -> Result<()> {
     let _ = wake_tx.send(());
     let pool_task = tokio::spawn(pool.clone().run(wake_rx));
     engine::session::set_disc_fill(args.disc_fill && !args.no_disc_fill);
+    engine::session::set_prop_takeback(args.prop_takeback);
     if let Some(port) = args.god_voice_port {
         tokio::spawn(engine::god::listen(port));
     }

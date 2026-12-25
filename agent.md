@@ -358,7 +358,8 @@ The user's order: **Combat lobby first** (`mpl_lobby_b_combat`, symbol
 
 - Fury: whoever holds the controller (entry 3, HELD bit) steers; the ship turns to the controller's facing
   with or without the trigger. Trigger (ComponentEvent ENGINE_ON/OFF) = thrust (drag 1.31). Engine off it
-  coasts (drag 0.12, native's velocity stays flat for seconds) and keeps its spin (decay 0.4/s); sleeps when slow.
+  coasts (no drag) and keeps its spin (`dw/dt = -0.008 w^3`, fits both recordings); sleeps once slow (< 0.045 m/s)
+  against something.
 - Engine sound: native answers the trigger with `SR15NetReplicatedDeltaUnreliableVars` on the lobby object,
   var `bec4d8edf6acf8f3` = 1 / 0. Also first disc grabs set vars (main `3261fa7226794279`=1, quarter-court
   `1b10bdc962b47fcc`=0 + `a22d90ef70f6fa83`=1, mini-arena `d2797da99ab317a5`=1). `Props::vars`; session sends

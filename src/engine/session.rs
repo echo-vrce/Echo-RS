@@ -546,6 +546,15 @@ struct FlightFill {
 
 static DISC_FILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the server takes a lobby object back from a player whose game went
+/// quiet about it, or has it jittering in a wall. Native does neither.
+static PROP_TAKEBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--prop-takeback`, `prop-takeback on|off`.
+pub fn set_prop_takeback(on: bool) {
+    PROP_TAKEBACK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Held-disc gap filling on or off (`--no-disc-fill`, `disc-fill on|off`).
 pub fn set_disc_fill(on: bool) {
     DISC_FILL.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -3081,7 +3090,7 @@ impl Session {
     /// of an object from the moment it grants it to someone else, or takes it
     /// back; passed on, they pulled it back to the old holder for everyone.
     fn lobby_objects(&mut self, from: SocketAddr, key: u64, set: u32, d: &[u8]) {
-        use super::props::{self, FURY_SET, Record, SHARED_ENTRY, entry_of, generation_of};
+        use super::props::{self, FURY_SET, Record, SHARED_ENTRY, entry_of};
         if d.get(..4).is_none_or(|o| o == [0xff; 4]) {
             return;
         }
@@ -3095,16 +3104,15 @@ impl Session {
             let owner = touch.map(|t| t.owner).filter(|o| *o != u32::MAX && self.handle_present(*o));
             let mine = owner.is_some_and(|o| (o & 0xffff) as usize == slot);
             // As the game's own server (`CR15NetPhysicsCS::SimStateCB`): only
-            // its owner's, passed on under the server's generation. What a
+            // its owner's, whatever generation they carry, passed on under
+            // the server's. What a
             // game sends before it is granted the object, everyone else
             // ignores; used here, the server stopped sending an object that
             // was still its own.
             let Some(touch) = touch.filter(|_| mine) else { continue };
-            if self.props_of(from, set, entry).accepts(set, entry, generation_of(r), Some(touch.generation), true) {
-                let mut r = *r;
-                props::set_generation(&mut r, touch.generation);
-                kept.push(r);
-            }
+            let mut r = *r;
+            props::set_generation(&mut r, touch.generation);
+            kept.push(r);
         }
         if kept.is_empty() {
             return;
@@ -5905,19 +5913,23 @@ impl Session {
         if std::mem::take(&mut self.lobby_gear_show_again) {
             self.lobby_gear_show();
         }
-        // The lobby objects nobody owns: what moves 40 times a second
-        // (native: 45), the rest a few times a second.
+        // The lobby objects nobody owns, moving or not, 45 times a second.
         if self.social {
             // Stepped by the time their states are stamped with, not by when
             // this frame came round: else the places don't fit the stamps.
             let at = wire_instant(now_us);
             self.set_props_room();
             self.props.step(at);
-            self.props.expire(Instant::now());
+            let take_back = PROP_TAKEBACK.load(std::sync::atomic::Ordering::Relaxed);
+            if take_back {
+                self.props.expire(Instant::now());
+            }
             if let Some(x) = self.xmas_props.as_mut() {
                 x.lend(self.props.shared_disc());
                 x.step(at);
-                x.expire(Instant::now());
+                if take_back {
+                    x.expire(Instant::now());
+                }
             }
             self.props_taken_back();
             self.lobby_goal();
@@ -5974,8 +5986,7 @@ impl Session {
     /// The lobby objects nobody owns: the shared ones to everyone, the set
     /// that differs to the stock or the christmas players only (the disc in
     /// it goes along in both). As native: every one of them, moving or not,
-    /// `PROPS_HZ` times a second (a set of more than a packet's worth takes
-    /// turns).
+    /// `PROPS_HZ` times a second.
     fn send_props(&mut self, frame: u64, now_us: u64) {
         // By the clock, whatever the frame rate: one send a slot.
         let slot = now_us * PROPS_HZ / 1_000_000;
@@ -5984,8 +5995,8 @@ impl Session {
         }
         let stamp = self.prop_stamp(now_us);
         let has_xmas = self.xmas_props.is_some();
-        let stock = self.props.broadcast(frame, stamp, true);
-        let own = self.xmas_props.as_mut().map(|x| x.broadcast(frame, stamp, true)).unwrap_or_default();
+        let stock = self.props.broadcast(frame, stamp);
+        let own = self.xmas_props.as_mut().map(|x| x.broadcast(frame, stamp)).unwrap_or_default();
         let seasonal = |body: &[u8]| is_seasonal(PHYSICS, u32::from_le_bytes(body[4..8].try_into().expect("4")));
         for p in self.peers.values_mut().filter(|p| p.stage == Stage::Joined) {
             let xmas = has_xmas && p.xmas;
@@ -9820,7 +9831,7 @@ mod server_mute_tests {
         s.peers.get_mut(&a[3]).unwrap().joined_at = Some(Instant::now() - Duration::from_secs(600));
         a[..3].iter().for_each(|a| drop(took(&mut s, *a)));
         s.send_props(0, 100000);
-        for (i, want) in [28, 28, 18, 18].into_iter().enumerate() {
+        for (i, want) in [36, 36, 18, 18].into_iter().enumerate() {
             let got = took(&mut s, a[i]);
             assert_eq!(count(&got, FURY_SET), vec![want], "player {i}'s own set, once");
             assert_eq!(count(&got, super::super::props::QC_SET).len(), 1, "player {i}: the shared set");
@@ -10004,7 +10015,7 @@ mod server_mute_tests {
             let to = s.peers.get_mut(&a[2]).unwrap();
             std::mem::take(&mut to.t.queued_mailbox).iter().filter(|m| m.0 == PHYSICS).map(|m| props::generation_of(&props::records(&m.2)[0])).collect::<Vec<_>>()
         };
-        let sent = |s: &mut Session| s.props.broadcast(0, 0, true).iter().filter(|b| b.1[4..8] == QC_SET.to_le_bytes()).flat_map(|b| props::records(&b.1)).any(|r| props::entry_of(&r) == 3);
+        let sent = |s: &mut Session| s.props.broadcast(0, 0).iter().filter(|b| b.1[4..8] == QC_SET.to_le_bytes()).flat_map(|b| props::records(&b.1)).any(|r| props::entry_of(&r) == 3);
         assert!(heard(&mut s, 0, &state(0)).is_empty(), "not granted yet");
         assert!(sent(&mut s), "still the server's");
         assert!(ask(&mut s, 0, u32::MAX));

@@ -22,11 +22,22 @@ The rules below now follow the game's own server, read from its code.
   object now, or they are declined. It no longer matters whether it is in a
   hand, how long ago it changed owner, or who had it last. Spectators can't
   take anything.
-- Lobby props nobody owns are all sent 45 times a second, moving or not.
+- Lobby props nobody owns are all sent 45 times a second, moving or not, and
+  all in one message. The Christmas lobby's used to take turns.
+- A lobby prop stays with the player who last had it until they leave or
+  someone else takes it. The server no longer takes it back because their game
+  went quiet about it, or because it jitters in a wall. `--prop-takeback` (or
+  `prop-takeback on` while running) turns that back on.
+- An explosion in the lobby's combat area takes a prop from the player who last
+  had it and pushes it, unless it is in their hand.
+- The Fury coasts on at the same speed with the engine off, and its spin dies
+  down as in the recordings. It stops once it comes to rest against something.
 - A gap in the disc's states is no longer filled with the server's own guess.
   `--disc-fill` (or `disc-fill on` while running) turns that back on.
 
 ### Fixed
+- The lobby disc goes back to its place five minutes after it left a player's
+  hand. It never did while that player was still in the lobby.
 - The server read a grab by hand as a grab by contact, and the other way
   round.
 
