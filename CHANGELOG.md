@@ -36,6 +36,23 @@ The rules below now follow the game's own server, read from its code.
   `--disc-fill` (or `disc-fill on` while running) turns that back on.
 
 ### Fixed
+- Combat: REPAIR MATRIX no longer plays copies of its sound on top of each
+  other. Everyone's health now goes out in one message a server frame, as
+  native does it. One message per healed player made each game stop and restart
+  the healing sound many times a second once two players were healed together.
+  Healing someone who was also regenerating did the same to that sound.
+- Combat: a player in two REPAIR MATRIX bubbles at once is healed by one of
+  them, not both.
+- Combat: two OVERCHARGE users linked to the same teammate no longer keep
+  restarting that teammate's few seconds of not being able to die. They could
+  not be killed for as long as both stayed linked.
+- Combat: OVERCHARGE's small heal no longer clears the last hit's details.
+- Combat: the payload no longer jumps 0.35 m forward at each checkpoint, or
+  twitches once it is home, time is up or the match is paused. Its sent speed
+  is now what it really does, on Fission's lift too. Its position goes out 45
+  times a second, as native's, and fits the time it is stamped with.
+- The "what reached this player" log line also counts hits on a player the
+  server had as dead, and killing hits that OVERCHARGE held off.
 - The lobby disc goes back to its place five minutes after it left a player's
   hand. It never did while that player was still in the lobby.
 - The server read a grab by hand as a grab by contact, and the other way

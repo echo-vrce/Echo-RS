@@ -474,6 +474,10 @@ pub struct Tally {
     pub dropped_team: u32,
     /// Their own shots on a player id the server knew no one by.
     pub shots_on_nobody: u32,
+    /// Hits on them while the server had them dead, and hits OVERCHARGE's
+    /// cheat death took the last of.
+    pub hits_while_dead: u32,
+    pub held_alive: u32,
     pub phase_shifts: u32,
     pub repair_matrices: u32,
     pub healed: f32,
@@ -662,18 +666,8 @@ fn health_body(owner: [u8; 8], slot: u32, life: &Life, entry: bool) -> Vec<u8> {
     b
 }
 
-/// A health broadcast for health coming back (heals): the regen kind until
-/// full, and ffffffff at 28 (no hit).
-fn regen_body(owner: [u8; 8], slot: u32, life: &Life) -> Vec<u8> {
-    let mut shown = *life;
-    shown.hurt = if life.full() { None } else { Some((HURT_REGEN, [0.0; 3], [0; 8], [0.0; 3])) };
-    let mut b = health_body(owner, slot, &shown, false);
-    b[28..32].copy_from_slice(&[0xff; 4]);
-    b
-}
-
 /// Native's regen broadcast: the last hit kept (place, cause, flag 0) with
-/// its kind + 8. With no hit kept, as `regen_body`.
+/// its kind + 8; with no hit kept, the 8 alone.
 fn regen_tick_body(owner: [u8; 8], slot: u32, life: &Life) -> Vec<u8> {
     let Some((kind, pos, cause, dir)) = life.hurt else {
         let mut shown = *life;
@@ -1055,7 +1049,8 @@ pub struct Gear {
     /// When each OVERCHARGE user's current use began, and which use each
     /// linked teammate's cheat death came from: one cheat death per use.
     oc_use: HashMap<SocketAddr, Instant>,
-    link_use: HashMap<SocketAddr, (SocketAddr, Instant)>,
+    /// Per (teammate, user): that use's start, and when its cheat death ends.
+    link_use: HashMap<(SocketAddr, SocketAddr), (Instant, Instant)>,
     /// The space combat objects live in: the lobby's combat area, or a combat
     /// map's level (native's Gauss server uses the level's id).
     space: [u8; 8],
@@ -1635,7 +1630,7 @@ impl Gear {
         self.boosted.remove(&who);
         self.links.remove(&who);
         self.oc_use.remove(&who);
-        self.link_use.retain(|t, (u, _)| *t != who && *u != who);
+        self.link_use.retain(|(t, u), _| *t != who && *u != who);
         // The leaver itself is gone: these go to the others.
         outs.into_iter().map(|o| Out { to: To::Others, ..o }).collect()
     }
@@ -2023,9 +2018,22 @@ impl Gear {
         let m = marker as u32;
         if (6_000_000..7_000_000).contains(&m) {
             debug!(%from, %target, "OVERCHARGE link broken");
-            self.links.remove(&target);
-            self.oc_linked.remove(&target);
-            self.boosted.remove(&target);
+            // This user's link only: another's goes on.
+            if let Some(l) = self.link_use.get_mut(&(target, from)) {
+                l.1 = now;
+            }
+            if self.oc_linked.get(&target) == Some(&from) {
+                self.oc_linked.remove(&target);
+            }
+            match self.link_ends(target).filter(|t| *t > now) {
+                Some(t) => {
+                    self.links.insert(target, t);
+                }
+                None => {
+                    self.links.remove(&target);
+                    self.boosted.remove(&target);
+                }
+            }
             return;
         }
         let link = (2_000_000..3_000_000).contains(&m) || (4_000_000..5_000_000).contains(&m);
@@ -2039,13 +2047,13 @@ impl Gear {
         if link && target != from {
             // Cheat death runs from the first link of this use, once: later
             // links of the same use don't start it again (they did, so a
-            // teammate kept linked could never die).
-            let ends = if self.link_use.get(&target) == Some(&(from, use_start)) {
-                self.links.get(&target).copied().unwrap_or(now)
-            } else {
-                self.link_use.insert(target, (from, use_start));
-                now + cheat_death()
-            };
+            // teammate kept linked could never die). Kept for each user: with
+            // one kept for the teammate, two users linking the same one took
+            // turns starting it again, and that teammate could not be killed.
+            if self.link_use.get(&(target, from)).is_none_or(|(start, _)| *start != use_start) {
+                self.link_use.insert((target, from), (use_start, now + cheat_death()));
+            }
+            let ends = self.link_ends(target).unwrap_or(now);
             debug!(%from, %target, cheat_death = ?ends.saturating_duration_since(now), "OVERCHARGE linked: damage cut, cannot die");
             self.links.insert(target, ends);
             self.oc_linked.insert(target, from);
@@ -2053,6 +2061,11 @@ impl Gear {
             debug!(%from, "OVERCHARGE use marker");
         }
         self.boosted.insert(target, now + overcharge_duration());
+    }
+
+    /// When the last of `target`'s cheat deaths ends.
+    fn link_ends(&self, target: SocketAddr) -> Option<Instant> {
+        self.link_use.iter().filter(|((t, _), _)| *t == target).map(|(_, (_, ends))| *ends).max()
     }
 
     /// What a hit on `who` really costs after OVERCHARGE: 25% off while boosted
@@ -2344,10 +2357,16 @@ impl Gear {
         let cheat = self.cheats_death(who, now);
         let life = self.lives.entry(who).or_default();
         if life.dead || amount <= 0.0 {
+            if life.dead {
+                self.tally.entry(who).or_default().hits_while_dead += 1;
+            }
             return Vec::new();
         }
         let (off_shield, mut off_core) = split_hit(life.health, life.core, amount);
         if cheat {
+            if off_core >= life.core {
+                self.tally.entry(who).or_default().held_alive += 1;
+            }
             off_core = off_core.min((life.core - 1.0).max(0.0));
         }
         life.health = (life.health - off_shield).max(0.0);
@@ -2610,7 +2629,14 @@ impl Gear {
                 let life = *life;
                 self.mark_respawned(from, self.clock());
                 debug!(%from, "player respawned");
-                let slot = d.get(8..12).map_or(self.slot_of(&from), |b| u32::from_le_bytes(b.try_into().expect("4")));
+                // The row their hits go on. Under another handle, their dead row
+                // stayed in every later health list.
+                let asked = d.get(8..12).map(|b| u32::from_le_bytes(b.try_into().expect("4")));
+                let known = self.bodies.contains_key(&from) || self.slots.contains_key(&from);
+                let slot = if known { self.slot_of(&from) } else { asked.unwrap_or(self.slot_of(&from)) };
+                if let Some(a) = asked.filter(|a| *a != slot) {
+                    self.health_rows.remove(&a);
+                }
                 vec![out(To::All, ty, d), out(To::All, HEALTH_BROADCAST, &health_body(arr8(d, 0), slot, &life, false))]
             }
             PLAYER_RESPAWN_COMPLETE => vec![out(To::Others, ty, d)],
@@ -3030,7 +3056,7 @@ impl Gear {
             .collect();
         let mut v = Vec::new();
         for a in near {
-            if let Some(o) = self.give_health_as(a, amount, thrower, true) {
+            if let Some(o) = self.give_health(a, amount, thrower) {
                 let slot = self.slot_of(&a);
                 let owner = self.bubble_owner.get(&a).copied().unwrap_or(DAMAGEABLE);
                 v.push(out(To::All, SHIELD_REPAIRED, &[owner.as_slice(), &slot.to_le_bytes(), &[0; 4]].concat()));
@@ -3044,14 +3070,13 @@ impl Gear {
     }
 
     /// Health back for `who` (never past full), credited to `by`: the
-    /// broadcast, or None when there was nothing to give.
+    /// broadcast, or None when there was nothing to give. As native's: the
+    /// last hit kept as it was (kind, place, cause), the regen timer left
+    /// alone, and the regeneration flag on it while they regenerate. A game
+    /// starts and stops the regeneration sound as that flag comes and goes:
+    /// heals without it, between regeneration's own, started it again with
+    /// every one (REPAIR MATRIX: up to 60 a second).
     fn give_health(&mut self, who: SocketAddr, amount: f32, by: SocketAddr) -> Option<Out> {
-        self.give_health_as(who, amount, by, false)
-    }
-
-    /// `keep_hit`: native's INSTANT REPAIR broadcast keeps the last hit as it
-    /// was (kind, place, cause) and leaves the regen timer alone.
-    fn give_health_as(&mut self, who: SocketAddr, amount: f32, by: SocketAddr, keep_hit: bool) -> Option<Out> {
         let slot = self.slot_of(&who);
         let owner = self.bubble_owner.get(&who).copied().unwrap_or(DAMAGEABLE);
         // No life yet: never hurt, so at full health.
@@ -3069,23 +3094,11 @@ impl Gear {
         life.core += to_core;
         life.health += to_shield;
         self.tally.entry(who).or_default().healed += got;
-        if keep_hit {
-            if life.full() {
-                life.lost_at = None;
-                life.regen_at = None;
-            }
-            let b = health_body(owner, slot, life, false);
-            self.credits.push(Credit::Heal { by, amount: got });
-            return Some(out(To::All, HEALTH_BROADCAST, &b));
-        }
         if life.full() {
             life.lost_at = None;
+            life.regen_at = None;
         }
-        // As native's regen broadcasts: no hit in it. It carried the last
-        // hit (kind, place, cause), so every heal tick (REPAIR MATRIX: each
-        // 50 ms) played as a fresh hit on the healed player's game.
-        life.hurt = None;
-        let b = regen_body(owner, slot, life);
+        let b = if life.regen_at.is_some() { regen_tick_body(owner, slot, life) } else { health_body(owner, slot, life, false) };
         self.credits.push(Credit::Heal { by, amount: got });
         Some(out(To::All, HEALTH_BROADCAST, &b))
     }
@@ -3350,7 +3363,7 @@ impl Gear {
     /// each teammate it links `heal_amt` over `dr_duration`
     /// (EchoCombat: `heal_amt_on_success` x `heal_fraction`, 60 x 0.05 = 3),
     /// at most `max_healing` each per use, so REPAIR MATRIX stays the healer.
-    fn overcharge_heal(&mut self, now: Instant, ready: &mut Vec<(SocketAddr, Out)>) {
+    fn overcharge_heal(&mut self, now: Instant, ready: &mut Vec<(SocketAddr, Out)>, step: Duration) {
         if self.oc_heals.is_empty() {
             return;
         }
@@ -3363,7 +3376,7 @@ impl Gear {
         let mut hs = std::mem::take(&mut self.oc_heals);
         for h in &mut hs {
             let end = now.min(h.until);
-            if now < h.until && end < h.last + REGEN_STEP {
+            if now < h.until && end < h.last + step {
                 continue;
             }
             let dt = end.saturating_duration_since(h.last).as_secs_f32();
@@ -3407,50 +3420,65 @@ impl Gear {
     /// they moved (a teammate's healing stopped at 8.02 m and came back at
     /// 7.94) and nothing in its settings asks for occlusion (INSTANT
     /// REPAIR's do): no line of sight needed, which ours wrongly asked.
-    fn repair(&mut self, now: Instant, ready: &mut Vec<(SocketAddr, Out)>) {
+    fn repair(&mut self, now: Instant, ready: &mut Vec<(SocketAddr, Out)>, step: Duration) {
         if self.matrices.is_empty() {
             return;
         }
         let rate = heal_setting("heal_amt", 114.0) / heal_setting("heal_duration", 12.0).max(0.1);
         let radius = heal_setting("heal_radius", 8.0);
         let self_mult = heal_setting("self_heal_mult", 1.0);
-        let mut healed: HashSet<SocketAddr> = HashSet::new();
+        // Whoever stands in two gets the older one's only, whichever steps
+        // now: they step at their own times, so a player in both had both.
+        let mut covered: HashSet<SocketAddr> = HashSet::new();
         let mut ms = std::mem::take(&mut self.matrices);
         for m in &mut ms {
+            let near: Vec<SocketAddr> = match self.bodies.get(&m.who) {
+                Some(&(_, at)) if self.alive(m.who) => {
+                    let team = self.teams.get(&m.who).copied().filter(|t| *t < 2);
+                    self.bodies
+                        .iter()
+                        .filter(|(a, (_, p))| (**a == m.who || (team.is_some() && self.teams.get(*a).copied() == team)) && self.in_combat(a) && dist(at, *p) <= radius)
+                        .map(|(a, _)| *a)
+                        .filter(|a| covered.insert(*a))
+                        .collect()
+                }
+                _ => {
+                    m.until = now;
+                    continue;
+                }
+            };
             let end = now.min(m.until);
-            if now < m.until && end < m.last + REGEN_STEP {
+            if now < m.until && end < m.last + step {
                 continue;
             }
             let dt = end.saturating_duration_since(m.last).as_secs_f32();
             m.last = end;
-            let Some(&(_, at)) = self.bodies.get(&m.who) else {
-                m.until = now;
-                continue;
-            };
-            if !self.alive(m.who) {
-                m.until = now;
-                continue;
-            }
-            let team = self.teams.get(&m.who).copied().filter(|t| *t < 2);
-            let near: Vec<SocketAddr> = self
-                .bodies
-                .iter()
-                .filter(|(a, (_, p))| (**a == m.who || (team.is_some() && self.teams.get(*a).copied() == team)) && self.in_combat(a) && dist(at, *p) <= radius)
-                .map(|(a, _)| *a)
-                .collect();
             for a in near {
-                if !healed.insert(a) {
-                    continue;
-                }
                 // Native's ticks keep the last hit (its kind, shooter and
                 // place) as INSTANT REPAIR's do; only regeneration adds 8.
-                if let Some(o) = self.give_health_as(a, rate * dt * if a == m.who { self_mult } else { 1.0 }, m.who, true) {
+                if let Some(o) = self.give_health(a, rate * dt * if a == m.who { self_mult } else { 1.0 }, m.who) {
                     ready.push((a, o));
                 }
             }
         }
         ms.retain(|m| m.until > now);
         self.matrices = ms;
+    }
+
+    /// The bubbles' heals up to now, whatever is left of their step: a health
+    /// list is about to go out. A game takes a shield that did not grow since
+    /// the list before as its healing over, and starts the sound again with
+    /// the next that did.
+    pub fn heal_now(&mut self, now: Instant) -> Vec<(SocketAddr, Out)> {
+        let mut ready = Vec::new();
+        self.repair(now, &mut ready, Duration::ZERO);
+        self.overcharge_heal(now, &mut ready, Duration::ZERO);
+        ready
+    }
+
+    /// Every player's health as it stands, if there is any.
+    pub fn health_now(&self, owner: [u8; 8]) -> Option<Out> {
+        (!self.health_rows.is_empty()).then(|| out(To::All, HEALTH_BROADCAST, &self.health_list(owner)))
     }
 
     /// When `due` (or `due_stock`) next has work: the exact time where the
@@ -3569,8 +3597,8 @@ impl Gear {
             let b = regen_tick_body(owner, slot, life);
             ready.push((*who, out(To::All, HEALTH_BROADCAST, &b)));
         }
-        self.repair(now, &mut ready);
-        self.overcharge_heal(now, &mut ready);
+        self.repair(now, &mut ready, REGEN_STEP);
+        self.overcharge_heal(now, &mut ready, REGEN_STEP);
         self.arc_mines(now, &mut ready);
         self.neutron_blasts(now, &mut ready);
         let mut fields = std::mem::take(&mut self.fields);
@@ -5300,6 +5328,69 @@ mod tests {
         assert_eq!(echo.len(), 1);
         assert_eq!(echo[0].body, ev);
         assert_eq!(g.on_message(me, BULLET_COLLISION, &bc, t0).len(), 1, "it takes hits again");
+    }
+
+    /// REPAIR MATRIX on someone who also regenerates: every broadcast has the
+    /// regeneration flag, as native's. Coming and going, it started the
+    /// game's regeneration sound again with each tick.
+    #[test]
+    fn a_matrix_over_regeneration_keeps_the_flag_steady() {
+        let (mut g, me, them, t0) = two_in_the_area();
+        g.teams.insert(me, 0);
+        g.teams.insert(them, 0);
+        let v = g.hurt(them, 60.0, 4, [0.0; 3], [1; 8], None);
+        assert_eq!(v.len(), 1);
+        let from = g.lives[&them].lost_at.expect("hurt").max(t0) + REGEN_DELAY;
+        g.on_message(me, HEAL_BUBBLE_ACTIVATE, &unhex("8ec21d00d315993fd1eb3d3fa8a2fdb10000000000000000"), from);
+        let mut flags = Vec::new();
+        for k in 0..300u32 {
+            for (a, o) in g.due(from + Duration::from_millis(5) * k) {
+                if a == them && o.ty == HEALTH_BROADCAST {
+                    flags.push(o.body[20] & 8 != 0);
+                }
+            }
+        }
+        assert!(g.lives[&them].full());
+        let starts = flags.windows(2).filter(|w| !w[0] && w[1]).count();
+        assert!(flags.len() > 50 && starts <= 1, "{starts} starts in {}", flags.len());
+    }
+
+    /// Two matrices over the same player heal them once, however their steps
+    /// fall (both did, at 19 a second).
+    #[test]
+    fn two_matrices_do_not_add_up() {
+        let (mut g, me, them, t0) = two_in_the_area();
+        g.teams.insert(me, 0);
+        g.teams.insert(them, 0);
+        g.hurt(them, 100.0, 4, [0.0; 3], [1; 8], None);
+        let use_it = unhex("8ec21d00d315993fd1eb3d3fa8a2fdb10000000000000000");
+        g.on_message(me, HEAL_BUBBLE_ACTIVATE, &use_it, t0);
+        g.on_message(them, HEAL_BUBBLE_ACTIVATE, &use_it, t0 + Duration::from_millis(5));
+        for k in 0..1000u32 {
+            g.due(t0 + Duration::from_millis(5) * k);
+        }
+        let got = g.lives[&them].health - 12.0;
+        assert!((got - 47.5).abs() < 1.0, "9.5 a second for 5 s: {got}");
+    }
+
+    /// Two OVERCHARGE users linking the same teammate in turns: the cheat
+    /// death of each runs from its own first link, and then they can die.
+    #[test]
+    fn two_overcharge_links_do_not_make_someone_immortal() {
+        let (mut g, a, victim, t0) = two_in_the_area();
+        let b: SocketAddr = "10.9.9.9:1".parse().expect("addr");
+        let link = [space_and(player_id(1, 0)).as_slice(), &(-4_250_010.0f32).to_le_bytes(), &[0; 12]].concat();
+        let mut k = 0;
+        while Duration::from_millis(100) * k < cheat_death() + Duration::from_millis(200) {
+            g.damage_dealt(if k % 2 == 0 { a } else { b }, &link, t0 + Duration::from_millis(100) * k);
+            k += 1;
+        }
+        assert!(g.cheats_death(victim, t0 + cheat_death() - Duration::from_millis(100)));
+        assert!(!g.cheats_death(victim, t0 + Duration::from_millis(100) * k), "over for good");
+    }
+
+    fn space_and(id: [u8; 8]) -> Vec<u8> {
+        [[0u8; 8], id].concat()
     }
 
     /// A war room target in a match: native's `LocallyTrackedDamage` in the

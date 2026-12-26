@@ -2292,9 +2292,10 @@ impl Combat {
             // Clients draw the payload a little ahead of the server's (they
             // run it on from its last speed), so players let go when they see
             // it on the checkpoint and the server's stopped just short: it
-            // only counted at the next push. Within CHECKPOINT_SNAP, not rolling
-            // back, it is there (and put exactly on it).
-            let snap = if p.speed >= 0.0 && p.hud.2 >= 0 { CHECKPOINT_SNAP } else { 0.01 };
+            // only counted at the next push. Stopped within CHECKPOINT_SNAP, it
+            // is there (and put exactly on it). One still pushed runs up to it,
+            // as native's: put there early, it jumped at every checkpoint.
+            let snap = if p.speed == 0.0 && p.hud.2 >= 0 { CHECKPOINT_SNAP } else { 0.01 };
             if p.next < p.track.checkpoints.len() && p.dist >= p.track.checkpoints[p.next] - snap {
                 p.dist = p.dist.max(p.track.checkpoints[p.next]);
                 if p.next + 1 == p.track.checkpoints.len() {
@@ -2678,12 +2679,22 @@ impl Combat {
         }
         phys_set(&mut d, r + PHYS_ROT, 32, rotation_bits(look_along(f)));
         // Its speed along the track (rolling back: x SLOW_REVERSE), 0 held.
-        let moving = p.hud.2 != 0 || p.autodrive_to.is_some();
-        let v = if !moving || p.hold > 0.0 { 0.0 } else if p.speed < 0.0 { p.speed * SLOW_REVERSE } else { p.speed };
-        // What it really moves by: with the game's own speed sent for a x2
-        // payload, the clients ran it on too slowly and every update pulled it
-        // forward.
-        let v = v * pspeed;
+        // Nothing moves it outside play (over, paused, starting again): the
+        // last speed, still sent then, had the clients run it on and every
+        // update pull it back. Driving itself, it moves at the drive's speed.
+        let running = self.phase == Phase::Playing && !self.paused() && self.restarting.is_none();
+        let v = if !running {
+            0.0
+        } else if p.autodrive_to.is_some() {
+            AUTODRIVE_MPS
+        } else if p.hud.2 == 0 || p.hold > 0.0 {
+            0.0
+        } else {
+            // What it really moves by: with the game's own speed sent for a
+            // x2 payload, the clients ran it on too slowly and every update
+            // pulled it forward.
+            (if p.speed < 0.0 { p.speed * SLOW_REVERSE } else { p.speed }) * pspeed
+        };
         // Velocity along the track itself (down the lift too), not the level facing.
         let m = along;
         let l = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt().max(1e-6);
@@ -3573,6 +3584,47 @@ mod tests {
                 assert_eq!(get(&native, i, 1), get(&ours, i, 1), "bit {i}");
             }
         }
+    }
+
+    /// The speed sent is what the payload does: the drive's own on the lift,
+    /// none once the match is over or paused; and pushed, it runs up to a
+    /// checkpoint without a jump.
+    #[test]
+    fn the_payload_s_sent_speed_is_its_own() {
+        let get = |d: &[u8], at: usize, n: usize| (0..n).fold(0u32, |v, k| v | u32::from((d[(at + k) >> 3] >> ((at + k) & 7)) & 1) << k);
+        let speed = |c: &Combat| {
+            let d = c.payload_physics(1).expect("payload map");
+            let r = PHYS_HEAD_BITS + 3 * PHYS_RECORD_BITS + PHYS_VEL;
+            (0..3).map(|k| ((get(&d, r + 12 * k, 12) as f32 - 1536.0) / 32.0).powi(2)).sum::<f32>().sqrt()
+        };
+        let mut c = playing(fission());
+        let (mut drove, mut last) = (0, 0.0);
+        for _ in 0..(200.0f32 / 0.01) as u32 {
+            let me = on_payload(&mut c, 1);
+            c.step(0.01, &[me]);
+            let p = c.payload.as_ref().expect("payload");
+            assert!(p.dist - last < 0.03, "jumped {} at {}", p.dist - last, p.dist);
+            last = p.dist;
+            if p.autodrive_to.is_some() && c.phase == Phase::Playing {
+                drove += 1;
+                assert!((speed(&c) - AUTODRIVE_MPS).abs() < 0.05, "{}", speed(&c));
+            }
+            if c.phase != Phase::Playing {
+                break;
+            }
+        }
+        assert!(drove > 1000, "{drove}");
+        assert_eq!(c.phase, Phase::Over, "at {last}");
+        assert_eq!(speed(&c), 0.0, "home: it stands still");
+        // Time up in the middle of a push.
+        let mut c = playing(fission());
+        for _ in 0..300 {
+            let me = on_payload(&mut c, 1);
+            c.step(0.01, &[me]);
+        }
+        assert!(speed(&c) > 1.0);
+        c.finish(Winner::Blue);
+        assert_eq!(speed(&c), 0.0);
     }
 
     #[test]

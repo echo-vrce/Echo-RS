@@ -2139,6 +2139,10 @@ pub struct Session {
     xmas_props: Option<super::props::Props>,
     /// The `PROPS_HZ` slot they last went out in.
     props_slot: Option<u64>,
+    /// The last payload state's slot (`PROPS_HZ`), as `props_slot`.
+    payload_slot: Option<u64>,
+    /// Someone's health changed since the last frame: the list's owner id.
+    health_due: Option<[u8; 8]>,
     /// `arena.server_disc` last frame: when the server takes the disc back
     /// (goal, match start, new round, restart) nobody owns it any more.
     server_disc_was: bool,
@@ -2558,6 +2562,8 @@ impl Session {
             props: super::props::Props::new(),
             xmas_props: (super::xmas::season() != Season::None).then(super::props::Props::christmas),
             props_slot: None,
+            payload_slot: None,
+            health_due: None,
             server_disc_was: false,
             god_seq: 0,
             god: None,
@@ -3027,6 +3033,11 @@ impl Session {
     fn send_gear(&mut self, from: SocketAddr, o: super::gear::Out) {
         use super::gear::To;
         let o = self.gear.finish(o);
+        // Health goes out once a frame, everyone's in one (`send_health`).
+        if o.ty == super::gear::HEALTH_BROADCAST {
+            self.health_due = o.body.get(..8).and_then(|b| b.try_into().ok());
+            return;
+        }
         // A gear station's bit cleared (the gun put back, or the player
         // gone): native's level script shows the station's gun again.
         if o.ty == super::gear::SET_BITS && o.body.len() == 8 && o.body[0] & 1 == 0 {
@@ -3043,6 +3054,22 @@ impl Session {
             To::Sender => self.reliable_to(from, o.ty, &o.body),
             To::Others => self.relay_reliable(from, o.ty, &o.body, false),
             To::All => self.relay_reliable(from, o.ty, &o.body, true),
+        }
+    }
+
+    /// What changed of the players' health since the last frame, in one list,
+    /// as native's update sends it. One for each player's change made a game
+    /// take the others in a REPAIR MATRIX as no longer healed, and start
+    /// their healing sound again with the next: dozens of copies a second,
+    /// as soon as two players were healed together.
+    fn send_health(&mut self) {
+        let Some(owner) = self.health_due.take() else { return };
+        for (_, o) in self.gear.heal_now(Instant::now()) {
+            self.gear.finish(o);
+        }
+        let Some(o) = self.gear.health_now(owner) else { return };
+        for p in self.peers.values_mut().filter(|p| p.stage == Stage::Joined) {
+            p.t.queue_reliable(o.ty, &o.body);
         }
     }
 
@@ -5066,7 +5093,7 @@ impl Session {
     fn drop_peer(&mut self, addr: SocketAddr, code: Option<pb::lobby_entrant_removed_message::Code>) {
         let Some(p) = self.peers.remove(&addr) else { return };
         if let Some(t) = self.gear.take_tally(addr).filter(|_| self.combat.is_some()) {
-            info!(%addr, slot = p.slot, shot_at = t.shot_at, damage_taken = t.damage_taken.round(), deaths = t.deaths, dropped_immune = t.dropped_immune, dropped_spawning = t.dropped_spawning, dropped_team = t.dropped_team, shots_on_nobody = t.shots_on_nobody, phase_shifts = t.phase_shifts, repair_matrices = t.repair_matrices, healed = t.healed.round(), "combat: what reached this player");
+            info!(%addr, slot = p.slot, shot_at = t.shot_at, damage_taken = t.damage_taken.round(), deaths = t.deaths, dropped_immune = t.dropped_immune, dropped_spawning = t.dropped_spawning, dropped_team = t.dropped_team, hits_while_dead = t.hits_while_dead, held_alive = t.held_alive, shots_on_nobody = t.shots_on_nobody, phase_shifts = t.phase_shifts, repair_matrices = t.repair_matrices, healed = t.healed.round(), "combat: what reached this player");
         }
         if self.close_at.is_some() && self.return_ev.is_some() {
             self.sent_back.insert(addr.ip());
@@ -5895,11 +5922,13 @@ impl Session {
             self.run_rules();
         }
         if self.combat.is_some() {
-            self.run_combat();
-            // The payload where it is, as native: with each other frame at
-            // its 90 Hz, so about 45 a second.
-            let every = (frame_hz() / 45).max(1);
-            if self.frame % every == 0
+            // Stepped by the time its state is stamped with (as the lobby's
+            // objects), not by when this frame came round.
+            self.run_combat(wire_instant(now_us));
+            // The payload where it is, 45 times a second as native, by the
+            // clock whatever the frame rate.
+            let slot = now_us * PROPS_HZ / 1_000_000;
+            if self.payload_slot.replace(slot) != Some(slot)
                 && let Some(body) = self.combat.as_ref().and_then(|c| c.payload_physics(now_us))
             {
                 let key = super::combat::PAYLOAD_PHYS_KEY + key_server_frame(frame) * 0x11;
@@ -5908,6 +5937,7 @@ impl Session {
                 }
             }
         }
+        self.send_health();
         self.reveal_unseen();
         self.replicate();
         if std::mem::take(&mut self.lobby_gear_show_again) {
@@ -6009,11 +6039,11 @@ impl Session {
 
     // ── Arena ──────────────────────────────────────────────────────────────
 
-    /// The combat match's flow (`combat.rs`), on wall time.
-    fn run_combat(&mut self) {
+    /// The combat match's flow (`combat.rs`) up to `at`, the frame's own time.
+    fn run_combat(&mut self, at: Instant) {
         let now = Instant::now();
-        let dt = self.combat_at.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(1.0));
-        self.combat_at = Some(now);
+        let dt = self.combat_at.map_or(0.0, |t| at.saturating_duration_since(t).as_secs_f32().min(1.0));
+        self.combat_at = Some(at);
         let players: Vec<super::combat::Player> = self
             .peers
             .iter()
@@ -10715,6 +10745,30 @@ mod server_mute_tests {
         s.flush_relays(at);
         assert!(s.udp_out.is_empty(), "the frame is under a margin away");
         assert!(s.peers[&a[1]].t.relay_waiting());
+    }
+
+    /// Health changes go out once a frame, everyone's in one list: a game
+    /// takes a shield that did not grow since the last list as no longer
+    /// healed, and starts the healing sound again with the next.
+    #[test]
+    fn health_goes_out_once_a_frame() {
+        use super::super::gear::{HEALTH_BROADCAST, Out, To};
+        let (mut s, a) = arena_with(&[(0, TEAM_BLUE), (1, TEAM_ORANGE)]);
+        let row = |slot: u32| {
+            let mut b = vec![7u8; 64];
+            b[8..12].copy_from_slice(&slot.to_le_bytes());
+            Out { to: To::All, ty: HEALTH_BROADCAST, body: b }
+        };
+        let lists = |s: &Session| s.peers[&a[0]].t.queued_reliable.iter().filter(|m| m.0 == HEALTH_BROADCAST).map(|m| m.1.len()).collect::<Vec<_>>();
+        for _ in 0..3 {
+            s.send_gear(a[0], row(0));
+            s.send_gear(a[1], row(1));
+        }
+        assert!(lists(&s).is_empty(), "waits for the frame");
+        s.send_health();
+        assert_eq!(lists(&s), [8 + 2 * 56]);
+        s.send_health();
+        assert_eq!(lists(&s).len(), 1, "nothing changed since");
     }
 
     /// The frame clock's wake points: on the wire clock's frame grid, the
