@@ -3,7 +3,7 @@
 All notable changes to echo-rust-server and its launcher. The server and the
 launcher share one version number.
 
-## Unreleased (branch `match-native`)
+## 0.8.7 (2026-12-26)
 
 The rules below now follow the game's own server, read from its code.
 
