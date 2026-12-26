@@ -1,0 +1,16 @@
+name: Restrict PRs to main
+
+on:
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  check-source-branch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify source branch is beta
+        if: github.head_ref != 'beta' || github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "Error: Pull requests into main must come from this repository's 'beta' branch."
+          exit 1
